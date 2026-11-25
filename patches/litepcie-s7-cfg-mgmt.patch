@@ -1,0 +1,91 @@
+diff --git a/litepcie/phy/s7pciephy.py b/litepcie/phy/s7pciephy.py
+index 8550bdd..32c2636 100644
+--- a/litepcie/phy/s7pciephy.py
++++ b/litepcie/phy/s7pciephy.py
+@@ -69,6 +69,20 @@ class S7PCIEPHY(LiteXModule):
+         self._max_request_size  = CSRStatus(16, description="Negiotiated Max Request Size (in bytes).")
+         self._max_payload_size  = CSRStatus(16, description="Negiotiated Max Payload Size (in bytes).")
+ 
++        self.tx_err_drop = Signal()
++        self.m_axis_rx_tvalid = Signal()
++        self.m_axis_rx_tdata = Signal()
++        self.s_axis_tx_tvalid = Signal()
++        self.s_axis_tx_tready = Signal()
++        self.s_axis_tx_tdata = Signal()
++        self.s_axis_tx_tlast = Signal()
++
++        self.cfg_mgmt_dwaddr = Signal(10)
++        self.cfg_mgmt_di = Signal(32)
++        self.cfg_mgmt_byte_en = Signal(4)
++        self.cfg_mgmt_wr_en = Signal()
++        self.cfg_mgmt_rd_wr_done = Signal()
++
+         # Parameters/Locals ------------------------------------------------------------------------
+         assert mode in ["Endpoint", "RootPort"]
+         self.mode = mode
+@@ -160,7 +174,8 @@ class S7PCIEPHY(LiteXModule):
+         device_number   = Signal(5)
+         function_number = Signal(3)
+         command         = Signal(16)
+-        dcommand        = Signal(16)
++        dcommand = self.dcommand = Signal(16)
++
+         self.comb += [
+             convert_size(dcommand[12:15], self.max_request_size, max_size=512),
+             convert_size(dcommand[5:8],   self.max_payload_size, max_size=512),
+@@ -223,7 +238,7 @@ class S7PCIEPHY(LiteXModule):
+         platform.add_platform_command("set_false_path -through [get_nets {{*pclk_sel}}]")
+ 
+         # Hard IP ----------------------------------------------------------------------------------
+-        m_axis_rx_tlast = Signal()
++        m_axis_rx_tlast = self.m_axis_rx_tlast = Signal()
+         m_axis_rx_tuser = Signal(32)
+ 
+         if self.mode == "Endpoint":
+@@ -294,7 +309,7 @@ class S7PCIEPHY(LiteXModule):
+ 
+             # TX
+             o_tx_buf_av                                  = Open(),
+-            o_tx_err_drop                                = Open(),
++            o_tx_err_drop                                = self.tx_err_drop, # Open(),
+             o_tx_cfg_req                                 = Open(),
+             i_tx_cfg_gnt                                 = 1,
+             i_s_axis_tx_tvalid                           = s_axis_tx.valid,
+@@ -325,11 +340,16 @@ class S7PCIEPHY(LiteXModule):
+ 
+             # Management Interface -----------------------------------------------------------------
+             o_cfg_mgmt_do                                = Open(),
+-            o_cfg_mgmt_rd_wr_done                        = Open(),
+-            i_cfg_mgmt_di                                = 0,
+-            i_cfg_mgmt_byte_en                           = 0,
+-            i_cfg_mgmt_dwaddr                            = 0,
+-            i_cfg_mgmt_wr_en                             = 0,
++            #o_cfg_mgmt_rd_wr_done                        = Open(),
++            o_cfg_mgmt_rd_wr_done = self.cfg_mgmt_rd_wr_done,
++            #i_cfg_mgmt_di                                = 0,
++            i_cfg_mgmt_di = self.cfg_mgmt_di,
++            #i_cfg_mgmt_byte_en                           = 0,
++            i_cfg_mgmt_byte_en = self.cfg_mgmt_byte_en,
++            #i_cfg_mgmt_dwaddr                            = 0,
++            i_cfg_mgmt_dwaddr = self.cfg_mgmt_dwaddr,
++            #i_cfg_mgmt_wr_en                             = 0,
++            i_cfg_mgmt_wr_en = self.cfg_mgmt_wr_en,
+             i_cfg_mgmt_rd_en                             = 0,
+             i_cfg_mgmt_wr_readonly                       = 0,
+             i_cfg_mgmt_wr_rw1c_as_rw                     = 0,
+@@ -464,6 +484,15 @@ class S7PCIEPHY(LiteXModule):
+             o_pcie_drp_do                                = Open(),
+         )
+ 
++        self.comb += [ self.m_axis_rx_tvalid.eq(m_axis_rx.valid),
++                       self.m_axis_rx_tdata.eq(m_axis_rx.dat),
++                       self.m_axis_rx_tlast.eq(m_axis_rx.last),
++                       self.s_axis_tx_tvalid.eq(s_axis_tx.valid),
++                       self.s_axis_tx_tready.eq(s_axis_tx.ready),
++                       self.s_axis_tx_tdata.eq(s_axis_tx.dat),
++                       self.s_axis_tx_tlast.eq(s_axis_tx.last),
++                       ]
++
+         self.pcie_phy_params.update(irq_ports)
+         self.pcie_phy_params.update(cfg_msg_ports)
+ 

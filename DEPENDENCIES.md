@@ -73,7 +73,7 @@ The soft core's recovered clocks stay inside the generated Verilog.
 |---|---|---|---|
 | This repo | git | `bengtsjolen/pcie_screamer`, branch `ecp5` | SoCs, DMA engines, Migen PHY, generated core Verilog |
 | `litex/litex`, `litex/litex-boards`, `litex/liteeth`, and the other `litex/*` clones | not tracked here | enjoy-digital / litex-hub | `requirements.txt` editable-installs them. `litex`, `litex-boards`, and `liteeth` track `origin/master` |
-| `litex/litepcie` | not tracked here | `enjoy-digital/litepcie` `master` | **2 local commits** ahead of `origin/master`, plus an uncommitted device-id edit saved as a patch |
+| `litex/litepcie` | not tracked here | `enjoy-digital/litepcie` `master` | upstream `master`, then the two patches in `patches/` |
 | `third_party/ECP5-PCIe` | git submodule | `bengtsjolen/ECP5-PCIe`, branch `pcie-screamer` | parent pins `d7d5fb5`, and that commit is on `origin/pcie-screamer` |
 
 `litex/` is a `litex_setup.py` checkout sitting in the working tree.
@@ -88,12 +88,23 @@ submodule.
 - LiteX into `litex/`, then `python3 -m venv venv` and
   `venv/bin/pip install -r requirements.txt`. `litex_setup.py` is not in
   this repo; the usual source is the upstream LiteX `litex_setup.py`.
-- `litex/litepcie` at upstream `master`, then the two commits below.
+- `litex/litepcie` at upstream `master` (`aceef740`), then, from this
+  repo:
+
+  ```sh
+  git -C litex/litepcie apply ../../patches/litepcie-tlp-error-completion.patch
+  git -C litex/litepcie apply ../../patches/litepcie-s7-cfg-mgmt.patch
+  ```
+
   The driver binds `10ee:0667` with `new_id` after `insmod`. The
   bitstream build prints that command. See
   [LITEPCIE_EXAMPLES.md](LITEPCIE_EXAMPLES.md).
-- `litex/liteeth` at upstream `master`, then
-  [patches/liteeth-ecp5-dynamic-tx-delay.patch](patches/liteeth-ecp5-dynamic-tx-delay.patch).
+- `litex/liteeth` at upstream `master` (`5689d38`), then:
+
+  ```sh
+  git -C litex/liteeth apply ../../patches/liteeth-ecp5-dynamic-tx-delay.patch
+  ```
+
   `soc_ecp5_udp.py` passes `dynamic_tx_delay=True`. Upstream LiteEth has
   no such argument.
 - Yosys, nextpnr-ecp5, ecppack, a RISC-V gcc for the consoles, and
@@ -140,20 +151,20 @@ source checkout and the snapshot inside the bitstream can differ.
 These are the files a LitePCIe PHY would be built from. `capture.py` and
 `host_dma.py` are bring-up tools and can stay here.
 
-### LitePCIe local commits
+### LitePCIe patches
 
-Neither commit is the ECP5 core.
+Neither patch is the ECP5 core. Both apply onto upstream `master`
+`aceef740`. The hashes are the local commits the diffs were taken from.
 
-| Commit | What it changes | Who needs it |
+| Patch | What it changes | Who needs it |
 |---|---|---|
-| `33defbe` | `tlp/depacketizer.py`: an error completion ends the request | `soc_ecp5_litepcie.py`, any `LitePCIeEndpoint` on this PHY |
-| `7245ec3` | `phy/s7pciephy.py`: `cfg_mgmt` and AXIS taps | Squirrel SoCs. The ECP5 PHY implements `cfg_mgmt` itself |
+| [patches/litepcie-tlp-error-completion.patch](patches/litepcie-tlp-error-completion.patch) (`33defbe`) | `tlp/depacketizer.py`: an error completion ends the request | `soc_ecp5_litepcie.py`, any `LitePCIeEndpoint` on this PHY |
+| [patches/litepcie-s7-cfg-mgmt.patch](patches/litepcie-s7-cfg-mgmt.patch) (`7245ec3`) | `phy/s7pciephy.py`: `cfg_mgmt` and AXIS taps | Squirrel SoCs. The ECP5 PHY implements `cfg_mgmt` itself |
 
-The search, V2, V4, and RawUDP images do not instantiate
+The search, one-dword, and RawUDP images do not instantiate
 `LitePCIeEndpoint`. They build against stock LitePCIe, apart from the
-LiteEth patch on the RawUDP image. The two commits are still local:
-they are not in this repo's git history. `litex/litex` and
-`litex/litex-boards` have no local commits.
+LiteEth patch on the RawUDP image. `litex/litex` and
+`litex/litex-boards` have no local commits and no patches.
 
 ### This repo, apart from the PHY
 
@@ -200,5 +211,3 @@ ports.
 - Regenerate `ecp5_pcie_core_gen1_ref156.v` from a clean `d7d5fb5` (or
   from whatever revision is chosen) so the header matches the source.
   The current header is `03ee03c-dirty`.
-- The two LitePCIe commits and the LiteEth TX-delay edit are patches on
-  local checkouts. A clone of this repo does not apply them.

@@ -1,0 +1,17 @@
+diff --git a/litepcie/tlp/depacketizer.py b/litepcie/tlp/depacketizer.py
+index ec1bfd3..d8073ef 100644
+--- a/litepcie/tlp/depacketizer.py
++++ b/litepcie/tlp/depacketizer.py
+@@ -342,7 +342,11 @@ class LitePCIeTLPDepacketizer(LiteXModule):
+                 cmp_source.first.eq(tlp_cmp.first),
+                 cmp_source.last.eq(tlp_cmp.last),
+                 cmp_source.len.eq(tlp_cmp.length),
+-                cmp_source.end.eq(tlp_cmp.length == (tlp_cmp.byte_count[2:])),
++                # A non-zero completion status (UR/CA/CRS) terminates the request: there
++                # will be no further split completions. Mark it finished so the controller
++                # returns the tag. A data-less Cpl has length 0 and a non-zero byte count,
++                # so the byte-count comparison alone leaves the tag stranded.
++                cmp_source.end.eq((tlp_cmp.length == (tlp_cmp.byte_count[2:])) | (tlp_cmp.status != 0)),
+                 cmp_source.adr.eq(tlp_cmp.lower_address),
+                 cmp_source.req_id.eq(tlp_cmp.requester_id),
+                 cmp_source.cmp_id.eq(tlp_cmp.completer_id),

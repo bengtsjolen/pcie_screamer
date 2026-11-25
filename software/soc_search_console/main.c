@@ -18,6 +18,11 @@ void isr(void)
 {
 }
 
+/* Current LiteX crt0 calls this before main. The console has no constructors. */
+void litex_startup_init(void)
+{
+}
+
 static void uart_putc(char c)
 {
 	while (uart_txfull_read())

@@ -8,8 +8,12 @@ from litex_boards.platforms import lattice_versa_ecp5
 
 DEVICES = ("LFE5UM", "LFE5UM5G")
 
-# The DCU uses dedicated SerDes and refclk pins (DCU0 CH0, EXTREF0) that must not be
-# requested as fabric IOs, so PERST# from litex-boards' "pcie_x1" is exposed on its own.
+# PERST# (A6) is also the perst pin of litex-boards' "pcie_x1". The Amaranth
+# ECP5-PCIe netlist places DCU0 and EXTREF0 inside the primitive and has no pad
+# ports for those sites, so those SoCs request only this pin. Requesting
+# "pcie_x1" as well would add a second set of top-level ports on the same pins.
+# The soft PHY requests "pcie_x1" (its serdes ports are wired in Migen) and must
+# not also request "pcie_perst_n".
 _io = [
     ("pcie_perst_n", 0, Pins("A6"), IOStandard("LVCMOS33")),
 ]

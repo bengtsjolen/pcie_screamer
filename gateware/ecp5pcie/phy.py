@@ -102,8 +102,9 @@ class ECP5PCIePHY(Module, AutoCSR):
         ]
         self.sync += mgmt_hold.eq((self.cfg_mgmt_wr_en | mgmt_hold) & config_space.we)
 
-        # The SoC's BME timer uses `sync.pcie`. The TLP streams are in `sys`, so this domain
-        # follows `sys` rather than the 62.5 MHz DCU word clock.
+        # LiteX add_pcie false-paths sys against phy.cd_pcie.clk. The TLP streams and
+        # cfg_mgmt are in sys, so application logic belongs in sys. This domain is the
+        # same clock only so that false path has a clock to name.
         self.clock_domains.cd_pcie = ClockDomain()
         self.comb += [
             self.cd_pcie.clk.eq(ClockSignal("sys")),

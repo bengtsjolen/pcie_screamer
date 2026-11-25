@@ -18,7 +18,13 @@ the hard IP in reset until the host clears that bit.
 
 import argparse
 import os
+import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+if "--soft-phy" in sys.argv:
+    for _name in ("litex", "liteiclink", "litex-boards", "litepcie"):
+        sys.path.insert(0, str(ROOT / "contrib" / _name))
 
 from migen import *
 from migen.genlib.resetsync import AsyncResetSynchronizer
@@ -44,9 +50,18 @@ from gateware.udp_pcileech import UDP_PORT, UDPWordBridge, InboundTLPSplit
 
 from platforms.pcie_versa import Platform, DEVICES
 
-ROOT = Path(__file__).resolve().parent
-
 LED_ACTIVE_LOW = True
+
+
+def _size_field(value):
+    """Encode a PCIe size (128 << n bytes) as the 3-bit Device Control field."""
+    code = Signal(3)
+    cases = {}
+    size = 128
+    for i in range(6):
+        cases[size] = code.eq(i)
+        size *= 2
+    return code, Case(value, cases)
 
 MAC_ADDRESS = 0x10e2d5000001
 IP_ADDRESS  = "192.168.1.50"
@@ -67,20 +82,20 @@ ETH_CLK_FREQ = int(70e6)
 
 
 class _CRG(Module):
-    def __init__(self, platform):
+    def __init__(self, platform, sys_clk_freq=None, eth_clk_freq=ETH_CLK_FREQ):
         self.clock_domains.cd_sys = ClockDomain()
-
-        # The PCIe core wants this 100 MHz clock directly, with no PLL.
-        clk100 = platform.request("clk100")
-        rst_n  = platform.request("rst_n")
-        self.comb += self.cd_sys.clk.eq(clk100)
-        self.specials += AsyncResetSynchronizer(self.cd_sys, ~rst_n)
-
-        # Ethernet MAC clock only. The PCIe core keeps the raw 100 MHz pin.
         self.clock_domains.cd_eth = ClockDomain()
+        clk100 = platform.request("clk100")
         self.submodules.pll = pll = ECP5PLL()
         pll.register_clkin(clk100, 100e6)
-        pll.create_clkout(self.cd_eth, ETH_CLK_FREQ)
+        if sys_clk_freq is None:
+            # The ECP5-PCIe core wants this 100 MHz clock directly, with no PLL.
+            rst_n = platform.request("rst_n")
+            self.comb += self.cd_sys.clk.eq(clk100)
+            self.specials += AsyncResetSynchronizer(self.cd_sys, ~rst_n)
+        else:
+            pll.create_clkout(self.cd_sys, sys_clk_freq)
+        pll.create_clkout(self.cd_eth, eth_clk_freq)
 
 
 class _EthTxSkew(LiteXModule):
@@ -173,15 +188,17 @@ class _TXStoreForwardPHY(Module):
 
 class SoCECP5UDP(SoCMini):
     def __init__(self, platform, refclk_freq, ignore_perst=False, uart_baudrate=115200,
-                 eth_phy=0, ip_address=IP_ADDRESS):
-        sys_clk_freq = int(100e6)
+                 eth_phy=0, ip_address=IP_ADDRESS, soft_phy=False):
+        sys_clk_freq = int(62.5e6 if soft_phy else 100e6)
+        eth_clk_freq = sys_clk_freq if soft_phy else ETH_CLK_FREQ
         SoCMini.__init__(self, platform, sys_clk_freq,
             ident         = "pcie_screamer ECP5 PCIeLeech UDP",
             ident_version = True,
         )
 
-        self.submodules.crg = _CRG(platform)
-        platform.add_period_constraint(self.crg.cd_eth.clk, 1e9/ETH_CLK_FREQ)
+        self.submodules.crg = _CRG(platform,
+            sys_clk_freq if soft_phy else None, eth_clk_freq)
+        platform.add_period_constraint(self.crg.cd_eth.clk, 1e9/eth_clk_freq)
         self.add_uartbone(uart_name="serial", baudrate=uart_baudrate)
 
         self.comb += [
@@ -189,14 +206,45 @@ class SoCECP5UDP(SoCMini):
             platform.request("refclk_rst_n").eq(1),
         ]
 
-        perst_n = platform.request("pcie_perst_n")
-        self.submodules.pcie_phy = phy = ECP5PCIePHY(platform, perst_n,
-            gen          = 1,
-            refclk_freq  = refclk_freq,
-            ignore_perst = ignore_perst,
-            bar0_size    = 0x10000,
-        )
-        self.add_csr("pcie_phy")
+        if soft_phy:
+            from gateware.versa_softphy import build_versa_softphy, softphy_leds
+            self.submodules.serdes, phy = build_versa_softphy(
+                platform, self.crg.cd_sys.clk, 0x10000)
+            self.submodules.pcie_phy = phy
+            softphy_leds(self, platform, self.serdes, phy, LED_ACTIVE_LOW)
+            # MSE | BME once the link is up, so the host does not have to setpci.
+            bme_done  = Signal()
+            bme_timer = Signal(20)
+            bme_pulse = Signal()
+            self.sync += [
+                bme_pulse.eq(0),
+                If(~bme_done,
+                    If(phy._link_status.fields.status,
+                        If(bme_timer < (1 << 20) - 1,
+                            bme_timer.eq(bme_timer + 1),
+                        ).Elif(~bme_pulse,
+                            bme_pulse.eq(1),
+                            bme_done.eq(1),
+                        ),
+                    ),
+                ),
+            ]
+            self.comb += [
+                phy.cfg_mgmt_dwaddr.eq(1),
+                phy.cfg_mgmt_di.eq(0x00000006),
+                phy.cfg_mgmt_byte_en.eq(0x3),
+                phy.cfg_mgmt_wr_en.eq(bme_pulse),
+            ]
+        else:
+            perst_n = platform.request("pcie_perst_n")
+            self.submodules.pcie_phy = phy = ECP5PCIePHY(platform, perst_n,
+                gen          = 1,
+                refclk_freq  = refclk_freq,
+                ignore_perst = ignore_perst,
+                bar0_size    = 0x10000,
+            )
+        if not soft_phy:
+            self.add_csr("pcie_phy")
 
         # RGMII. TX is clocked from the PHY's RX clock, as on the LiteX Versa target.
         # The TX clock delay is a DELAYF so it can be stepped over UARTBone.
@@ -215,7 +263,7 @@ class SoCECP5UDP(SoCMini):
         # so the port's own CDC lands on that clock too. A second crossing
         # brings the 32-bit port back to the PCIe/sys side.
         ethcore = LiteEthUDPIPCore(
-            eth_phy_sf, MAC_ADDRESS, ip_address, ETH_CLK_FREQ,
+            eth_phy_sf, MAC_ADDRESS, ip_address, eth_clk_freq,
             with_icmp=True, rx_cdc_depth=2048, tx_cdc_depth=64)
         udp = ethcore.udp.crossbar.get_port(UDP_PORT, dw=32)
         self.submodules.ethcore = ClockDomainsRenamer("eth")(ethcore)
@@ -236,10 +284,22 @@ class SoCECP5UDP(SoCMini):
         self.submodules.pcileech_fifo = fifo = PCILeechFIFO(
             inactivity_one_shot=True,
             inactivity_ticks=0x000186a0,  # host writes this 1 ms value; the cap below wins
-            inactivity_ticks_cap=10_000,  # 100 µs at 100 MHz, then the same keepalive marker
+            inactivity_ticks_cap=int(100e-6 * sys_clk_freq),  # 100 µs, then the same keepalive marker
             device_id=0x05,               # NeTV2 RawUDP: LeechCore read/write delays are 0
         )
         # PCILeechFIFO ties usb_rx.ready high itself, so only valid/data are driven here.
+        if soft_phy:
+            # Device Control: Max Payload [7:5], Max Read Request [14:12].
+            mps_n, mps_case = _size_field(phy.max_payload_size)
+            mrrs_n, mrrs_case = _size_field(phy.max_request_size)
+            dcommand = Signal(16)
+            self.comb += [
+                mps_case,
+                mrrs_case,
+                dcommand.eq(Cat(C(0, 5), mps_n, C(0, 4), mrrs_n, C(0, 1))),
+            ]
+        else:
+            dcommand = phy.config_space.dev_ctl
         self.comb += [
             fifo.usb_rx.valid.eq(bridge.usb_rx.valid),
             fifo.usb_rx.data.eq(bridge.usb_rx.data),
@@ -250,7 +310,7 @@ class SoCECP5UDP(SoCMini):
             fifo.phy_lnk_rate.eq(phy._link_status.fields.rate),
             fifo.phy_lnk_width.eq(phy._link_status.fields.width),
             fifo.phy_id.eq(phy.id),
-            fifo.cfg_dcommand.eq(phy.config_space.dev_ctl),
+            fifo.cfg_dcommand.eq(dcommand),
             fifo.tx_axis_seen.eq(phy.sink.valid & phy.sink.ready),
             fifo.rx_axis_seen.eq(phy.source.valid),
         ]
@@ -266,14 +326,15 @@ class SoCECP5UDP(SoCMini):
         from litex.soc.interconnect.packet import Arbiter
         self.submodules.tx_arb = Arbiter([inbound.source, packer.source], phy.sink)
 
-        core = phy.core
-        sys_count = Signal(27)
-        rx_count  = Signal(26)
-        self.sync += sys_count.eq(sys_count + 1)
-        self.sync.pcie_rx += rx_count.eq(rx_count + 1)
-        leds = Cat(sys_count[-1], core.perst_n, core.rx_present, core.rx_locked,
-                   core.rx_aligned, core.link_up, core.dll_up, rx_count[-1])
-        self.comb += platform.request_all("user_led").eq(~leds if LED_ACTIVE_LOW else leds)
+        if not soft_phy:
+            core = phy.core
+            sys_count = Signal(27)
+            rx_count  = Signal(26)
+            self.sync += sys_count.eq(sys_count + 1)
+            self.sync.pcie_rx += rx_count.eq(rx_count + 1)
+            leds = Cat(sys_count[-1], core.perst_n, core.rx_present, core.rx_locked,
+                       core.rx_aligned, core.link_up, core.dll_up, rx_count[-1])
+            self.comb += platform.request_all("user_led").eq(~leds if LED_ACTIVE_LOW else leds)
 
 
 def main():
@@ -291,6 +352,8 @@ def main():
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--load", action="store_true", help="Load bitstream into SRAM over JTAG")
     parser.add_argument("--flash", action="store_true")
+    parser.add_argument("--soft-phy", action="store_true",
+                        help="LitePCIe soft PHY instead of the ECP5-PCIe netlist")
     args = parser.parse_args()
 
     if args.device != "LFE5UM":
@@ -303,6 +366,8 @@ def main():
     refclk_freq = args.refclk_mhz * 1e6
     platform = Platform(device=args.device)
     build_name = f"soc_ecp5_udp_{args.device.lower()}_gen1_ref{int(refclk_freq / 1e6)}"
+    if args.soft_phy:
+        build_name += "_softphy"
     output_dir = ROOT / "build" / build_name
 
     soc = SoCECP5UDP(platform,
@@ -311,6 +376,7 @@ def main():
         uart_baudrate = args.uart_baudrate,
         eth_phy       = args.eth_phy,
         ip_address    = args.ip_address,
+        soft_phy      = args.soft_phy,
     )
     builder = Builder(soc, output_dir=str(output_dir), csr_csv=str(output_dir / "csr.csv"))
     builder.build(run=args.build, build_name=build_name, seed=args.seed)

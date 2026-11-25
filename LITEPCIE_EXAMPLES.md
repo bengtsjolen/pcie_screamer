@@ -86,9 +86,9 @@ the `new_id` line for that id. The soc script
 copies `litex/litepcie/litepcie/software` to
 `build/soc_ecp5_litepcie_lfe5um_gen1_ref156/litepcie_software` and writes
 `csr.h`, `soc.h`, and `mem.h` there.
-`litex/litepcie` commit `33defbe` is also local: a completion with
-`status != 0` ends the request, so the DMA reader frees the tag instead
-of stalling.
+Apply [patches/litepcie-tlp-error-completion.patch](patches/litepcie-tlp-error-completion.patch)
+first. A completion with `status != 0` then ends the request, so the
+DMA reader frees the tag instead of stalling.
 
 `--seed 24` is required for this netlist. The build passes
 `--timing-allow-fail`, so the bitstream is still written when `clk100`

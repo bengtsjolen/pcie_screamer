@@ -8,7 +8,13 @@ soc_squirrel_search.py. On-chip buffers only.
 
 import argparse
 import os
+import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+if "--soft-phy" in sys.argv:
+    for _name in ("litex", "liteiclink", "litex-boards", "litepcie"):
+        sys.path.insert(0, str(ROOT / "contrib" / _name))
 
 from migen import *
 from migen.genlib.resetsync import AsyncResetSynchronizer
@@ -27,8 +33,6 @@ from gateware.chunk_dma import ChunkDMA
 from gateware.read_bench import ReadBench
 
 from platforms.pcie_versa import Platform, DEVICES
-
-ROOT = Path(__file__).resolve().parent
 
 LED_ACTIVE_LOW = True
 
@@ -75,18 +79,24 @@ class WishboneReadReg(Module):
 
 
 class _CRG(Module):
-    def __init__(self, platform):
+    def __init__(self, platform, sys_clk_freq=None):
         self.clock_domains.cd_sys = ClockDomain()
         clk100 = platform.request("clk100")
-        rst_n  = platform.request("rst_n")
-        self.comb += self.cd_sys.clk.eq(clk100)
-        self.specials += AsyncResetSynchronizer(self.cd_sys, ~rst_n)
+        if sys_clk_freq is None:
+            rst_n = platform.request("rst_n")
+            self.comb += self.cd_sys.clk.eq(clk100)
+            self.specials += AsyncResetSynchronizer(self.cd_sys, ~rst_n)
+        else:
+            from litex.soc.cores.clock import ECP5PLL
+            self.submodules.pll = pll = ECP5PLL()
+            pll.register_clkin(clk100, 100e6)
+            pll.create_clkout(self.cd_sys, sys_clk_freq)
 
 
 class SoCECP5Search(SoCCore):
     def __init__(self, platform, gen=1, refclk_freq=None, fabric_clk=False,
-                 bar0_size=0x1000, ignore_perst=False):
-        sys_clk_freq = int(100e6)
+                 bar0_size=0x1000, ignore_perst=False, soft_phy=False):
+        sys_clk_freq = int(62.5e6 if soft_phy else 100e6)
         SoCCore.__init__(self, platform, sys_clk_freq,
             cpu_type            = "vexriscv",
             cpu_variant         = "minimal",
@@ -102,30 +112,40 @@ class SoCECP5Search(SoCCore):
             ident_version       = True,
         )
 
-        self.submodules.crg = _CRG(platform)
+        self.submodules.crg = _CRG(platform, sys_clk_freq if soft_phy else None)
         self.comb += [
             platform.request("refclk_en").eq(1),
             platform.request("refclk_rst_n").eq(1),
         ]
 
-        self.submodules.pcie_phy = pcie_phy = ECP5PCIePHY(platform,
-            platform.request("pcie_perst_n"),
-            gen          = gen,
-            refclk_freq  = refclk_freq,
-            fabric_clk   = fabric_clk,
-            ignore_perst = ignore_perst,
-            bar0_size    = bar0_size,
-        )
-        self.add_csr("pcie_phy")
+        if soft_phy:
+            from gateware.versa_softphy import build_versa_softphy, softphy_leds
+            self.submodules.serdes, pcie_phy = build_versa_softphy(
+                platform, self.crg.cd_sys.clk, bar0_size)
+            self.submodules.pcie_phy = pcie_phy
+            softphy_leds(self, platform, self.serdes, pcie_phy, LED_ACTIVE_LOW)
+        else:
+            self.submodules.pcie_phy = pcie_phy = ECP5PCIePHY(platform,
+                platform.request("pcie_perst_n"),
+                gen          = gen,
+                refclk_freq  = refclk_freq,
+                fabric_clk   = fabric_clk,
+                ignore_perst = ignore_perst,
+                bar0_size    = bar0_size,
+            )
+        if not soft_phy:
+            self.add_csr("pcie_phy")
 
         self.pcie_id = CSRStatus(16)
         self.comb += self.pcie_id.status.eq(pcie_phy.id)
-        self.add_csr("pcie_id")
+        if not soft_phy:
+            self.add_csr("pcie_id")
 
+        # cfg_mgmt is in sys. cd_pcie is not a second clock on this PHY.
         bme_done  = Signal()
         bme_timer = Signal(20)
         bme_pulse = Signal()
-        self.sync.pcie += [
+        self.sync += [
             bme_pulse.eq(0),
             If(~bme_done,
                 If(pcie_phy._link_status.fields.status,
@@ -146,16 +166,19 @@ class SoCECP5Search(SoCCore):
         ]
 
         self.submodules.chunk_dma = chunk_dma = ChunkDMA()
-        self.add_csr("chunk_dma")
+        if not soft_phy:
+            self.add_csr("chunk_dma")
         self.bus.add_slave(
             name   = "dma_buf",
             slave  = chunk_dma.bus,
             region = SoCRegion(origin=0x20000000, size=0x2000, mode="r"),
         )
         self.bench_select = CSRStorage(1)
-        self.add_csr("bench_select")
+        if not soft_phy:
+            self.add_csr("bench_select")
         self.submodules.read_bench = read_bench = ReadBench()
-        self.add_csr("read_bench")
+        if not soft_phy:
+            self.add_csr("read_bench")
         self.bus.add_slave(
             name   = "read_buf",
             slave  = read_bench.bus,
@@ -209,14 +232,15 @@ class SoCECP5Search(SoCCore):
             read_bench.requester_id.eq(pcie_phy.id),
         ]
 
-        core = pcie_phy.core
-        sys_count = Signal(27)
-        rx_count  = Signal(26)
-        self.sync += sys_count.eq(sys_count + 1)
-        self.sync.pcie_rx += rx_count.eq(rx_count + 1)
-        leds = Cat(sys_count[-1], core.perst_n, core.rx_present, core.rx_locked,
-                   core.rx_aligned, core.link_up, core.dll_up, rx_count[-1])
-        self.comb += platform.request_all("user_led").eq(~leds if LED_ACTIVE_LOW else leds)
+        if not soft_phy:
+            core = pcie_phy.core
+            sys_count = Signal(27)
+            rx_count  = Signal(26)
+            self.sync += sys_count.eq(sys_count + 1)
+            self.sync.pcie_rx += rx_count.eq(rx_count + 1)
+            leds = Cat(sys_count[-1], core.perst_n, core.rx_present, core.rx_locked,
+                       core.rx_aligned, core.link_up, core.dll_up, rx_count[-1])
+            self.comb += platform.request_all("user_led").eq(~leds if LED_ACTIVE_LOW else leds)
 
         # BRAM clock-to-out plus the slave data mux does not reach the CPU in 10 ns.
         for name, slave in list(self.bus.slaves.items()):
@@ -224,8 +248,12 @@ class SoCECP5Search(SoCCore):
             self.submodules += WishboneReadReg(slave, front)
             self.bus.slaves[name] = front
 
-    def add_csr_bridge(self, name="csr", origin=None, register=False):
-        super().add_csr_bridge(name=name, origin=origin, register=True)
+    def add_csr_bridge(self, name="csr", origin=None, register=False, with_register=None):
+        # No SDRAM, so LiteX would leave this bridge combinatorial.
+        if with_register is not None:
+            super().add_csr_bridge(name=name, origin=origin, with_register=True)
+        else:
+            super().add_csr_bridge(name=name, origin=origin, register=True)
 
     def check_bios_requirements(self):
         for mem in ["rom", "sram"]:
@@ -245,6 +273,8 @@ def main():
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--load", action="store_true")
     parser.add_argument("--flash", action="store_true")
+    parser.add_argument("--soft-phy", action="store_true",
+                        help="LitePCIe soft PHY instead of the ECP5-PCIe netlist")
     args = parser.parse_args()
 
     if args.fabric_clk:
@@ -264,6 +294,8 @@ def main():
     build_name = f"soc_ecp5_search_{args.device.lower()}_gen{args.gen}"
     if not args.fabric_clk:
         build_name += f"_ref{int(refclk_freq / 1e6)}"
+    if args.soft_phy:
+        build_name += "_softphy"
     output_dir = ROOT / "build" / build_name
 
     soc = SoCECP5Search(platform,
@@ -271,6 +303,7 @@ def main():
         refclk_freq  = refclk_freq,
         fabric_clk   = args.fabric_clk,
         ignore_perst = args.ignore_perst,
+        soft_phy     = args.soft_phy,
     )
     builder = Builder(soc, output_dir=str(output_dir), csr_csv=str(output_dir / "csr.csv"))
     builder.software_packages = []

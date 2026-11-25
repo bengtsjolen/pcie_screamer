@@ -2,4 +2,21 @@ __pycache__
 tools/oss-cad-suite/
 tools/bin/
 venv/
-build/soc_ecp5_*
+
+# Build output (bitstreams, logs, generated gateware, Vivado scratch).
+/build/
+
+# Vendored upstream trees, each its own clone (see DEPENDENCIES.md).
+/litex/
+/PCIeSquirrel/
+/contrib/litex/
+/contrib/liteiclink/
+/contrib/litex-boards/
+/contrib/litepcie/
+/contrib/LeechCore/
+/contrib/pcileech-v4.20/
+
+# Local test captures and scratch.
+dump*.test
+*.tshark
+\#*\#
