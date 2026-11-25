@@ -1,0 +1,110 @@
+diff --git a/litepcie/phy/soft/core.py b/litepcie/phy/soft/core.py
+index 1b6e651..b29aa1a 100644
+--- a/litepcie/phy/soft/core.py
++++ b/litepcie/phy/soft/core.py
+@@ -9,7 +9,7 @@ Layer, Data Link Layer and Transaction Layer glue on FPGA transceivers. x1 to x8
+ (see doc/softphy.md for the validated configurations)."""
+ 
+ from migen import *
+-from migen.genlib.cdc import MultiReg
++from migen.genlib.cdc import MultiReg, PulseSynchronizer
+ 
+ from litex.gen import *
+ 
+@@ -227,6 +227,59 @@ class SoftPCIEPHY(LiteXModule, AutoCSR):
+             MultiReg(max_payload_size,  self._max_payload_size.status,  "sys"),
+         ]
+ 
++        # Local config write, same ports as the hard-IP cfg_mgmt port. The register file lives in
++        # "pcie"; these ports are in `cd`. A host CfgWr in that cycle wins and the write is retried.
++        self.cfg_mgmt_dwaddr     = Signal(10)
++        self.cfg_mgmt_di         = Signal(32)
++        self.cfg_mgmt_byte_en    = Signal(4)
++        self.cfg_mgmt_wr_en      = Signal()
++        self.cfg_mgmt_rd_wr_done = Signal()
++
++        payload = Signal(10 + 32 + 4)
++        toggle  = Signal()
++        cdc = self.sync if cd == "sys" else getattr(self.sync, cd)
++        cdc += If(self.cfg_mgmt_wr_en,
++            payload.eq(Cat(self.cfg_mgmt_dwaddr, self.cfg_mgmt_di, self.cfg_mgmt_byte_en)),
++            toggle.eq(~toggle),
++        )
++        toggle_pcie  = Signal()
++        payload_pcie = Signal(len(payload))
++        self.specials += [
++            MultiReg(toggle,  toggle_pcie,  "pcie"),
++            MultiReg(payload, payload_pcie, "pcie"),
++        ]
++        toggle_pcie_d = Signal()
++        wr_req = Signal()
++        self.sync.pcie += toggle_pcie_d.eq(toggle_pcie)
++        self.comb += wr_req.eq(toggle_pcie ^ toggle_pcie_d)
++
++        cap_adr = Signal(10)
++        cap_dat = Signal(32)
++        cap_be  = Signal(4)
++        pending = Signal()
++        accept  = Signal()
++        self.comb += [
++            accept.eq(pending & ~tl.cfg.we),
++            tl.cfg.mgmt_we.eq(accept),
++            tl.cfg.mgmt_adr.eq(cap_adr),
++            tl.cfg.mgmt_be.eq(cap_be),
++            tl.cfg.mgmt_dat.eq(cap_dat),
++        ]
++        self.sync.pcie += [
++            If(accept,
++                pending.eq(0),
++            ),
++            If(wr_req & ~pending & ~accept,
++                Cat(cap_adr, cap_dat, cap_be).eq(payload_pcie),
++                pending.eq(1),
++            ),
++        ]
++        self.cfg_mgmt_cdc = PulseSynchronizer("pcie", cd)
++        self.comb += [
++            self.cfg_mgmt_cdc.i.eq(tl.cfg.mgmt_done),
++            self.cfg_mgmt_rd_wr_done.eq(self.cfg_mgmt_cdc.o),
++        ]
++
+     # Timing Constraints ---------------------------------------------------------------------------
+     def add_timing_constraints(self, sys_clk):
+         self.serdes.add_timing_constraints(sys_clk)
+diff --git a/litepcie/phy/soft/tl/config_space.py b/litepcie/phy/soft/tl/config_space.py
+index c42e096..3018392 100644
+--- a/litepcie/phy/soft/tl/config_space.py
++++ b/litepcie/phy/soft/tl/config_space.py
+@@ -32,6 +32,14 @@ class PCIeConfigSpace(LiteXModule):
+         self.dat_w = Signal(32) # i
+         self.dat_r = Signal(32) # o
+ 
++        # Local write (cfg_mgmt). Same masked update as a host CfgWr. A host write of this
++        # dword in the same cycle wins; mgmt_done stays low then so the caller can retry.
++        self.mgmt_we   = Signal()   # i
++        self.mgmt_adr  = Signal(10) # i
++        self.mgmt_be   = Signal(4)  # i
++        self.mgmt_dat  = Signal(32) # i
++        self.mgmt_done = Signal()   # o
++
+         # Status inputs.
+         self.link_speed  = Signal(4, reset=1) # i: Link Status speed.
+         self.link_width  = Signal(6, reset=1) # i: Link Status width.
+@@ -61,6 +69,8 @@ class PCIeConfigSpace(LiteXModule):
+                     if byte_mask:
+                         self.sync += If(self.we & self.be[b] & (self.adr == adr),
+                             storage[8*b:8*(b+1)].eq(self.dat_w[8*b:8*(b+1)] & byte_mask)
++                        ).Elif(self.mgmt_we & self.mgmt_be[b] & (self.mgmt_adr == adr),
++                            storage[8*b:8*(b+1)].eq(self.mgmt_dat[8*b:8*(b+1)] & byte_mask)
+                         )
+             else:
+                 storage = None
+@@ -68,6 +78,8 @@ class PCIeConfigSpace(LiteXModule):
+             cases[adr] = self.dat_r.eq(read)
+             return storage
+ 
++        self.comb += self.mgmt_done.eq(self.mgmt_we & ~self.we)
++
+         log2_vectors = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5}[msi_vectors]
+ 
+         # Header ------------------------------------------------------------------------------------
