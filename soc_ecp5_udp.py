@@ -39,7 +39,7 @@ from litex.soc.interconnect.packet import PacketFIFO
 from litex.soc.interconnect.csr import CSRStatus, CSRStorage, CSRField
 
 from liteeth.common import eth_udp_user_description, eth_phy_description
-from liteeth.phy.ecp5rgmii import LiteEthPHYRGMII
+from liteeth.phy.parallel.rgmii.ecp5 import LiteEthPHYRGMII
 from liteeth.mac.gap import LiteEthMACGap
 from liteeth.core import LiteEthUDPIPCore
 

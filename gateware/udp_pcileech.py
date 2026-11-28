@@ -33,10 +33,10 @@ class UDPWordBridge(Module):
         peer_ip    = Signal(32)
         peer_port  = Signal(16)
         peer_valid = Signal()
-        # LiteEth leaves last_be at 0 on every beat except the last, where it
-        # marks the valid bytes. A whole word is still data, so keep it.
+        # LiteEth qualifies each beat with be, one bit per byte. A beat whose mask is
+        # empty carries no pipe data, so it is not forwarded.
         self.comb += [
-            self.usb_rx.valid.eq(port.source.valid & (~port.source.last | (port.source.last_be != 0))),
+            self.usb_rx.valid.eq(port.source.valid & (port.source.be != 0)),
             self.usb_rx.data.eq(port.source.data),
             port.source.ready.eq(1),
         ]
@@ -74,7 +74,7 @@ class UDPWordBridge(Module):
             port.sink.valid.eq(tx_fifo.source.valid),
             port.sink.data.eq(tx_fifo.source.data),
             port.sink.last.eq(sent == (send_len - 1)),
-            port.sink.last_be.eq(0xf),
+            port.sink.be.eq(0xf),
             port.sink.length.eq(send_len << 2),
             port.sink.src_port.eq(udp_port),
             port.sink.dst_port.eq(peer_port),

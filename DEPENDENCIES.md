@@ -107,11 +107,56 @@ submodule.
 
   `soc_ecp5_udp.py` passes `dynamic_tx_delay=True`. Upstream LiteEth has
   no such argument.
+- The checkouts actually in use are recorded below. The patch files in
+  `patches/` are kept for both generations.
 - Yosys, nextpnr-ecp5, ecppack, a RISC-V gcc for the consoles, and
   openFPGALoader. The Squirrel images need Vivado.
 - `git submodule update --init` only when regenerating the core Verilog
   with `tools/gen_ecp5_pcie_core.py`. That step also needs Amaranth 0.4
   from `requirements.txt`.
+
+### Checkouts, before and after 2026-11-26
+
+The "before" column is the commit that was checked out until the
+fast-forward on 2026-11-26 around 12:06, taken from each repo's reflog.
+That is the tree the earlier RawUDP and LitePCIe tests were built from.
+`contrib/` was cloned later, on 2026-11-24, from then-current master, and
+fast-forwarded in the same pass. `--soft-phy` puts `contrib/{litex,liteiclink,litex-boards,litepcie}`
+ahead of the `litex/` checkouts.
+
+A date bisect checks out, in every repo, the last commit at or before
+that date, then reapplies the patch that matches that LiteEth revision.
+`patches/liteeth-ecp5-dynamic-tx-delay.patch` applies to `5689d38`, where
+the PHY is `liteeth/phy/ecp5rgmii.py`. The PHY file moved at `557820d`
+(2026-09-28). `patches/liteeth-9544281-rgmii-timing.patch` applies to
+`9544281`. `patches/litepcie-softphy-rx-budget.patch` applies to
+`contrib/litepcie` `01d5a5f` and is the seed-9 gate delta, not part of
+the earlier test tree.
+
+| Tree | Before | Before date | Now |
+|---|---|---|---|
+| `litex/migen` | `e19524c` | 2026-01-05 | `b38dca7` (2026-10-13) |
+| `litex/litex` | `a0330bdbf` | 2026-03-10 | `9683f8883` (2026-11-25) |
+| `litex/litex-boards` | `dc89d117` | 2026-03-05 | `7e945c834` (2026-11-24) |
+| `litex/liteeth` | `5689d38` | 2026-02-11 | `9544281` (2026-11-26) |
+| `litex/litepcie` | `aceef740`, then local `33defbe`, `7245ec3` | 2026-03-06 | `2d7377a`, then rebased `6a2e06d`, `384ac3b` |
+| `litex/liteiclink` | `678793d` | 2026-02-20 | `9ebb1cd` (2026-11-24) |
+| `litex/litedram` | `51de2b0` | 2026-02-19 | `17c5b51` (2026-11-24) |
+| `contrib/litex` | `afed66238` | 2026-11-20 | `9683f8883` (2026-11-25) |
+| `contrib/litex-boards` | `2ccda12` | 2026-11-20 | `7e945c834` (2026-11-24) |
+| `contrib/liteiclink` | `1783bea` | 2026-11-20 | `9ebb1cd` (2026-11-24) |
+| `contrib/litepcie` | `2d7377a` (branch start, 2026-11-25) | 2026-11-24 | `01d5a5f`, plus the rx-budget patch |
+
+Patches still in `patches/`:
+
+| File | Applies to |
+|---|---|
+| `liteeth-ecp5-dynamic-tx-delay.patch` | `litex/liteeth` `5689d38` |
+| `liteeth-9544281-rgmii-timing.patch` | `litex/liteeth` `9544281`. TX `DELAYF`, ready register after the TX CDC, register on the RX CRC checker |
+| `litepcie-tlp-error-completion.patch` | `litex/litepcie` `aceef740` (now commit `6a2e06d`) |
+| `litepcie-s7-cfg-mgmt.patch` | `litex/litepcie` `aceef740` (now commit `384ac3b`) |
+| `litepcie-softphy-cfg-mgmt.patch` | soft PHY `cfg_mgmt` port, commit `01d5a5f` on `contrib/litepcie` |
+| `litepcie-softphy-rx-budget.patch` | uncommitted gate delta on `contrib/litepcie` `01d5a5f`: non-posted admission and the 1024-dword read budget |
 
 ## Layer by layer
 

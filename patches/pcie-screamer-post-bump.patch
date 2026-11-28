@@ -1,0 +1,202 @@
+diff --git a/docs/superpowers/specs/2026-11-01-ecp5-open-pcie-design.md b/docs/superpowers/specs/2026-11-01-ecp5-open-pcie-design.md
+index d970ab2..9175824 100644
+--- a/docs/superpowers/specs/2026-11-01-ecp5-open-pcie-design.md
++++ b/docs/superpowers/specs/2026-11-01-ecp5-open-pcie-design.md
+@@ -273,7 +273,7 @@ has plain clock and reset ports.
+ 
+ - Amaranth 0.4.5 and Migen share the project `venv` (Python 3.12); the
+   packages do not overlap. Pins live in `requirements.txt`: `migen` from
+-  `litex/migen` at GitHub `e19524c`, the LiteX packages editable from
++  `litex/migen` at `git.m-labs.hk` `b38dca7`, the LiteX packages editable from
+   `litex/`, and `amaranth==0.4.5`. The editable installs use
+   `editable_mode=compat`: with the default mode, running from the repo
+   root makes the `litex/` directory shadow the `litex` package as a
+@@ -658,7 +658,7 @@ months dominated by DLL corner cases.
+ | File | Purpose |
+ |---|---|
+ | `third_party/ECP5-PCIe` (submodule) | Fork of ECP5-PCIe at `c511d2e` plus the changes above |
+-| `requirements.txt` | Project `venv`: editable `litex/*` packages, Migen `e19524c`, `amaranth==0.4.5` |
++| `requirements.txt` | Project `venv`: editable `litex/*` packages, Migen `b38dca7`, `amaranth==0.4.5` |
+ | `tools/ensure_fpga_toolchain.sh` | OSS CAD Suite toolchain (exists) |
+ | `tools/gen_ecp5_pcie_core.py` | Generates the core Verilog for Gen1 and Gen2 |
+ | `tools/ecp5_pcie_status.py` | Reads status CSRs and drains the LTSSM/DLL trace over UARTBone |
+diff --git a/gateware/pcileech_fifo.py b/gateware/pcileech_fifo.py
+index a16d321..96c130f 100644
+--- a/gateware/pcileech_fifo.py
++++ b/gateware/pcileech_fifo.py
+@@ -506,6 +506,11 @@ class PCILeechFIFO(Module):
+         self.submodules.tlp_rx_fifo = tlp_rx_fifo = SyncFIFO(
+             TLP128_LAYOUT, tlp_rx_fifo_depth, buffered=True
+         )
++        # The FIFO's read data is the block RAM output. Register that beat before
++        # the mux assembles a 256-bit frame, so the RAM clock-to-out and the
++        # slot mux are not the same sys cycle.
++        self.submodules.tlp_rx_pipe = tlp_rx_pipe = stream.PipeValid(TLP128_LAYOUT)
++        self.comb += tlp_rx_fifo.source.connect(tlp_rx_pipe.sink)
+         tlp_filter_bypass = Signal()
+         self.comb += [
+             self.tlp_rx.connect(tlp64_to_128.sink),
+@@ -1353,20 +1358,20 @@ class PCILeechFIFO(Module):
+         # pcileech_mux.sv {rx_first, rx_last, 2'b00}. LeechCore 4.13+ will
+         # not start a TLP unless the first dword carries FIRST. That flag
+         # belongs only on dword 0, as in pcileech_tlps128_dst_fifo.
+-        tlp_first = tlp_rx_fifo.source.first
++        tlp_first = tlp_rx_pipe.source.first
+         tlp_last = [Signal() for _ in range(4)]
+         for i in range(4):
+             self.comb += tlp_last[i].eq(
+-                tlp_rx_fifo.source.last &
+-                (tlp_rx_fifo.source.keep == ((1 << (i + 1)) - 1))
++                tlp_rx_pipe.source.last &
++                (tlp_rx_pipe.source.keep == ((1 << (i + 1)) - 1))
+             )
+         for i in range(4):
+             self.comb += [
+-                mux.p_din[i].eq(tlp_rx_fifo.source.dat[32*i:32*(i + 1)]),
++                mux.p_din[i].eq(tlp_rx_pipe.source.dat[32*i:32*(i + 1)]),
+                 mux.p_ctx[i].eq(Cat(C(0b00, 2), tlp_last[i], tlp_first if i == 0 else 0)),
+-                mux.p_wr [i].eq(tlp_rx_fifo.source.valid & tlp_rx_fifo.source.keep[i] & mux.p_req[i]),
++                mux.p_wr [i].eq(tlp_rx_pipe.source.valid & tlp_rx_pipe.source.keep[i] & mux.p_req[i]),
+             ]
+-        self.comb += tlp_rx_fifo.source.ready.eq(mux.p_req[0])
++        self.comb += tlp_rx_pipe.source.ready.eq(mux.p_req[0])
+ 
+         # p4: CFG response — tag=0b01, ctx=0b00
+         self.comb += [
+diff --git a/gateware/udp_pcileech.py b/gateware/udp_pcileech.py
+index 19e773d..4128352 100644
+--- a/gateware/udp_pcileech.py
++++ b/gateware/udp_pcileech.py
+@@ -7,7 +7,9 @@ stores the first pipe byte in ``data[7:0]``, which is the bus order
+ 
+ Replies are datagrams back to the last sender, on the same port. A datagram
+ goes out when 256 words are queued or the stream has been idle for 64
+-cycles, so a short command response is not held for a full packet.
++cycles, so a short command response is not held for a full packet. The
++queue holds a second datagram, and words keep being accepted while one is
++on the wire: a transmit must not stall the PCIe completion path.
+ """
+ 
+ from migen import *
+@@ -33,10 +35,10 @@ class UDPWordBridge(Module):
+         peer_ip    = Signal(32)
+         peer_port  = Signal(16)
+         peer_valid = Signal()
+-        # LiteEth leaves last_be at 0 on every beat except the last, where it
+-        # marks the valid bytes. A whole word is still data, so keep it.
++        # LiteEth qualifies each beat with be, one bit per byte. A beat whose mask is
++        # empty carries no pipe data, so it is not forwarded.
+         self.comb += [
+-            self.usb_rx.valid.eq(port.source.valid & (~port.source.last | (port.source.last_be != 0))),
++            self.usb_rx.valid.eq(port.source.valid & (port.source.be != 0)),
+             self.usb_rx.data.eq(port.source.data),
+             port.source.ready.eq(1),
+         ]
+@@ -46,23 +48,33 @@ class UDPWordBridge(Module):
+             peer_valid.eq(1),
+         )
+ 
+-        tx_fifo = stream.SyncFIFO([("data", 32)], MAX_WORDS)
++        # Two datagrams: one can be handed to the MAC while the next is collected.
++        # usb_tx.ready stays high until both are queued, so a SEND does not
++        # backpressure the PCIe completion path for the whole packet time.
++        tx_fifo = stream.SyncFIFO([("data", 32)], MAX_WORDS * 2)
+         self.submodules.tx_fifo = tx_fifo
+-        send_len = Signal(max=MAX_WORDS + 1)
+-        sent     = Signal(max=MAX_WORDS + 1)
++        send_len = Signal(max=MAX_WORDS * 2 + 1)
++        sent     = Signal(max=MAX_WORDS * 2 + 1)
+         idle     = Signal(max=IDLE_FLUSH + 1)
+ 
+-        fsm = FSM(reset_state="COLLECT")
+-        self.submodules.fsm = fsm
+-        fsm.act("COLLECT",
++        self.comb += [
+             tx_fifo.sink.data.eq(self.usb_tx.data),
+             tx_fifo.sink.valid.eq(self.usb_tx.valid & peer_valid),
+             self.usb_tx.ready.eq(tx_fifo.sink.ready & peer_valid),
+-            If(self.usb_tx.valid,
+-                NextValue(idle, 0),
++        ]
++
++        fsm = FSM(reset_state="COLLECT")
++        self.submodules.fsm = fsm
++        sending_last = Signal()
++        self.comb += sending_last.eq(fsm.ongoing("SEND") & port.sink.valid & port.sink.ready & port.sink.last)
++        self.sync += [
++            If(self.usb_tx.valid | sending_last,
++                idle.eq(0),
+             ).Elif(idle != IDLE_FLUSH,
+-                NextValue(idle, idle + 1),
+-            ),
++                idle.eq(idle + 1),
++            )
++        ]
++        fsm.act("COLLECT",
+             If(peer_valid & tx_fifo.source.valid &
+                ((tx_fifo.level >= MAX_WORDS) | ((idle == IDLE_FLUSH) & ~self.usb_tx.valid)),
+                 NextValue(send_len, tx_fifo.level),
+@@ -74,7 +86,7 @@ class UDPWordBridge(Module):
+             port.sink.valid.eq(tx_fifo.source.valid),
+             port.sink.data.eq(tx_fifo.source.data),
+             port.sink.last.eq(sent == (send_len - 1)),
+-            port.sink.last_be.eq(0xf),
++            port.sink.be.eq(0xf),
+             port.sink.length.eq(send_len << 2),
+             port.sink.src_port.eq(udp_port),
+             port.sink.dst_port.eq(peer_port),
+@@ -83,7 +95,6 @@ class UDPWordBridge(Module):
+             If(port.sink.valid & port.sink.ready,
+                 NextValue(sent, sent + 1),
+                 If(port.sink.last,
+-                    NextValue(idle, 0),
+                     NextState("COLLECT"),
+                 ),
+             ),
+diff --git a/requirements.txt b/requirements.txt
+index 7a9e27b..84b554b 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,6 +1,7 @@
+ # Project venv (Python 3.12):  python3 -m venv venv && venv/bin/pip install -r requirements.txt
+ # The litex/* trees are local clones (see README); Migen must be at
+-# https://github.com/m-labs/migen.git e19524c. Editable installs use compat mode so
++# https://git.m-labs.hk/M-Labs/migen.git b38dca7 (the GitHub repo stopped at e19524c,
++# "Repo move"). Editable installs use compat mode so
+ # the litex/ checkout directory does not shadow the litex package when run from here.
+ -e ./litex/migen --config-settings editable_mode=compat
+ -e ./litex/litex --config-settings editable_mode=compat
+diff --git a/soc_ecp5_udp.py b/soc_ecp5_udp.py
+index a4cde8c..ba4207e 100644
+--- a/soc_ecp5_udp.py
++++ b/soc_ecp5_udp.py
+@@ -39,7 +39,7 @@ from litex.soc.interconnect.packet import PacketFIFO
+ from litex.soc.interconnect.csr import CSRStatus, CSRStorage, CSRField
+ 
+ from liteeth.common import eth_udp_user_description, eth_phy_description
+-from liteeth.phy.ecp5rgmii import LiteEthPHYRGMII
++from liteeth.phy.parallel.rgmii.ecp5 import LiteEthPHYRGMII
+ from liteeth.mac.gap import LiteEthMACGap
+ from liteeth.core import LiteEthUDPIPCore
+ 
+@@ -160,13 +160,13 @@ class _TXStoreForwardPHY(Module):
+     wreck the 125 MHz eth_tx timing.
+ 
+     The MAC-facing ``ready`` is tied high rather than taken from the FIFO. The
+-    RGMII PHY always held ``ready`` high, so the MAC TX datapath's internal
+-    cdc -> CRC -> gap ready chain terminated at a constant and was never a real
+-    timing path. Routing the FIFO's ``ready`` back into it instead lights that
+-    whole chain up as the eth_tx critical path. Tying it high keeps the PHY's
+-    constant-ready boundary; it is safe because the FIFO is far deeper than a
+-    max frame, only ever takes one byte per cycle, and drains at line rate, so
+-    it never fills.
++    RGMII PHY always held ``ready`` high. Routing the FIFO's ``ready`` back into
++    the MAC instead makes the whole cdc -> CRC -> gap ready chain the eth_tx
++    critical path. Tying it high keeps the PHY's constant-ready boundary; it is
++    safe because the FIFO is far deeper than a max frame, only ever takes one
++    byte per cycle, and drains at line rate, so it never fills. Preamble
++    insertion and the inter-frame gap still drop ready from their own state, and
++    the MAC registers that ready before it reaches the TX CDC read address.
+     """
+ 
+     def __init__(self, phy, depth=2048):

@@ -1,0 +1,131 @@
+diff --git a/liteeth/mac/core.py b/liteeth/mac/core.py
+index 96acf35..2f1af9f 100644
+--- a/liteeth/mac/core.py
++++ b/liteeth/mac/core.py
+@@ -172,6 +172,15 @@ class LiteEthMACCore(LiteXModule):
+                 self.comb += self.cdc_rst.eq(tx_cdc.ext_rst_to)
+                 self.submodules += tx_cdc
+                 self.pipeline.append(tx_cdc)
++                # The FIFO's read address is combinational in source.ready, and the ECP5 maps this
++                # shallow FIFO to distributed RAM. Preamble insertion and the inter-frame gap drop
++                # ready from their state even when the PHY ready is constant, so that state was
++                # reaching the RAM in the same cycle. Register ready first: the address is then a
++                # function of this buffer's valid flop.
++                tx_ready = stream.Buffer(eth_phy_description(dw), pipe_valid=False, pipe_ready=True)
++                tx_ready = self.to_cd(tx_ready, "eth_tx")
++                self.submodules += tx_ready
++                self.pipeline.append(tx_ready)
+ 
+             def add_converter(self, cd):
+                 """Add a stride converter in the selected clock domain."""
+diff --git a/liteeth/mac/crc.py b/liteeth/mac/crc.py
+index 67b2ec4..4a42e66 100644
+--- a/liteeth/mac/crc.py
++++ b/liteeth/mac/crc.py
+@@ -384,8 +384,6 @@ class LiteEthMACCRC32Checker(LiteXModule):
+     """
+     def __init__(self, description):
+         self.sink   = sink   = stream.Endpoint(description)
+-        self.source = source = stream.Endpoint(description)
+-
+         self.error = Signal()
+ 
+         # # #
+@@ -398,9 +396,17 @@ class LiteEthMACCRC32Checker(LiteXModule):
+         # CRC32 Checker.
+         self.crc = crc = LiteEthMACCRC32Check(data_width)
+ 
+-        # FIFO.
++        # Delay FIFO. ratio entries hold the FCS while the payload word is presented.
+         self.fifo = fifo = ResetInserter()(stream.SyncFIFO(description, ratio + 1))
+ 
++        # The CRC next-state is a combinational LFSR over the current word, and its error flag is
++        # written into the next FIFO in that same cycle. Register the checked beat first: the LFSR
++        # ends at these flip-flops and the following cycle only writes the RAM. Data, byte enable
++        # and the error move together, so the payload stays aligned with the CRC result.
++        self.pipe = pipe = stream.PipeValid(description)
++        self.source = pipe.source
++        source = pipe.sink
++
+         fifo_in   = Signal()
+         fifo_out  = Signal()
+         fifo_full = Signal()
+diff --git a/liteeth/phy/parallel/rgmii/ecp5.py b/liteeth/phy/parallel/rgmii/ecp5.py
+index 643d065..ccf8de3 100644
+--- a/liteeth/phy/parallel/rgmii/ecp5.py
++++ b/liteeth/phy/parallel/rgmii/ecp5.py
+@@ -367,11 +367,16 @@ class LiteEthPHYRGMIIRX(LiteXModule):
+ 
+ class LiteEthPHYRGMIICRG(LiteXModule):
+     def __init__(self, clock_pads, pads, with_hw_init_reset, tx_delay=2e-9, tx_clk=None,
+-        link_state = None,
++        link_state = None, dynamic_tx_delay=False,
+     ):
+         self._reset = CSRStorage(description="PHY reset.")
+         self.tx_enable     = Signal(reset=1)
+         self.tx_gap_cycles = Signal(max=eth_interpacket_gap*100 + 1, reset=eth_interpacket_gap)
++        # DELAYF controls for the TX clock. Unused unless dynamic_tx_delay is set.
++        self.tx_delay_move      = Signal()
++        self.tx_delay_direction = Signal()
++        self.tx_delay_load_n    = Signal(reset=1)
++        self.tx_delay_cflag     = Signal()
+ 
+         # # #
+ 
+@@ -399,20 +404,31 @@ class LiteEthPHYRGMIICRG(LiteXModule):
+         ]
+ 
+         eth_tx_clk_o = Signal()
+-        self.specials += [
+-            DDROutput(
+-                clk = ClockSignal("eth_tx"),
+-                i1  = tx_clock.rising,
+-                i2  = tx_clock.falling,
+-                o   = eth_tx_clk_o,
+-            ),
+-            Instance("DELAYG",
++        self.specials += DDROutput(
++            clk = ClockSignal("eth_tx"),
++            i1  = tx_clock.rising,
++            i2  = tx_clock.falling,
++            o   = eth_tx_clk_o,
++        )
++        if dynamic_tx_delay:
++            # 128 taps of ~25 ps, stepped at run time. Starts at 0.
++            self.specials += Instance("DELAYF",
++                p_DEL_MODE   = "USER_DEFINED",
++                p_DEL_VALUE  = 0,
++                i_A          = eth_tx_clk_o,
++                i_LOADN      = self.tx_delay_load_n,
++                i_MOVE       = self.tx_delay_move,
++                i_DIRECTION  = self.tx_delay_direction,
++                o_Z          = clock_pads.tx,
++                o_CFLAG      = self.tx_delay_cflag,
++            )
++        else:
++            self.specials += Instance("DELAYG",
+                 p_DEL_MODE  = "SCLK_ALIGNED",
+                 p_DEL_VALUE = tx_delay_taps,
+                 i_A         = eth_tx_clk_o,
+                 o_Z         = clock_pads.tx,
+             )
+-        ]
+ 
+         # Reset
+         self.reset = reset = Signal()
+@@ -439,6 +455,7 @@ class LiteEthPHYRGMII(LiteXModule):
+         with_inband_status = True,
+         tx_clk             = None,
+         with_dynamic_link  = False,
++        dynamic_tx_delay   = False,
+         ):
+         assert not (with_dynamic_link and not with_inband_status)
+ 
+@@ -456,6 +473,7 @@ class LiteEthPHYRGMII(LiteXModule):
+             tx_delay,
+             tx_clk,
+             link_state = link_state_tx,
++            dynamic_tx_delay = dynamic_tx_delay,
+         )
+         self.tx  = ClockDomainsRenamer("eth_tx")(LiteEthPHYRGMIITX(
+             pads,

@@ -506,6 +506,11 @@ class PCILeechFIFO(Module):
         self.submodules.tlp_rx_fifo = tlp_rx_fifo = SyncFIFO(
             TLP128_LAYOUT, tlp_rx_fifo_depth, buffered=True
         )
+        # The FIFO's read data is the block RAM output. Register that beat before
+        # the mux assembles a 256-bit frame, so the RAM clock-to-out and the
+        # slot mux are not the same sys cycle.
+        self.submodules.tlp_rx_pipe = tlp_rx_pipe = stream.PipeValid(TLP128_LAYOUT)
+        self.comb += tlp_rx_fifo.source.connect(tlp_rx_pipe.sink)
         tlp_filter_bypass = Signal()
         self.comb += [
             self.tlp_rx.connect(tlp64_to_128.sink),
@@ -1353,20 +1358,20 @@ class PCILeechFIFO(Module):
         # pcileech_mux.sv {rx_first, rx_last, 2'b00}. LeechCore 4.13+ will
         # not start a TLP unless the first dword carries FIRST. That flag
         # belongs only on dword 0, as in pcileech_tlps128_dst_fifo.
-        tlp_first = tlp_rx_fifo.source.first
+        tlp_first = tlp_rx_pipe.source.first
         tlp_last = [Signal() for _ in range(4)]
         for i in range(4):
             self.comb += tlp_last[i].eq(
-                tlp_rx_fifo.source.last &
-                (tlp_rx_fifo.source.keep == ((1 << (i + 1)) - 1))
+                tlp_rx_pipe.source.last &
+                (tlp_rx_pipe.source.keep == ((1 << (i + 1)) - 1))
             )
         for i in range(4):
             self.comb += [
-                mux.p_din[i].eq(tlp_rx_fifo.source.dat[32*i:32*(i + 1)]),
+                mux.p_din[i].eq(tlp_rx_pipe.source.dat[32*i:32*(i + 1)]),
                 mux.p_ctx[i].eq(Cat(C(0b00, 2), tlp_last[i], tlp_first if i == 0 else 0)),
-                mux.p_wr [i].eq(tlp_rx_fifo.source.valid & tlp_rx_fifo.source.keep[i] & mux.p_req[i]),
+                mux.p_wr [i].eq(tlp_rx_pipe.source.valid & tlp_rx_pipe.source.keep[i] & mux.p_req[i]),
             ]
-        self.comb += tlp_rx_fifo.source.ready.eq(mux.p_req[0])
+        self.comb += tlp_rx_pipe.source.ready.eq(mux.p_req[0])
 
         # p4: CFG response — tag=0b01, ctx=0b00
         self.comb += [

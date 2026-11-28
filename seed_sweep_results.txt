@@ -1,0 +1,2 @@
+seed 24: RGMII_RX= sys= pcie_link=
+seed 1: RGMII_RX= sys= pcie_link=

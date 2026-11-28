@@ -1,0 +1,507 @@
+diff --git a/litepcie/phy/soft/dll/core.py b/litepcie/phy/soft/dll/core.py
+index 6d6e825..70914f2 100644
+--- a/litepcie/phy/soft/dll/core.py
++++ b/litepcie/phy/soft/dll/core.py
+@@ -174,6 +174,9 @@ class DataLinkLayer(LiteXModule):
+             fc_tx.tlp_data.eq(tx.replay.fc_data),
+             tx.replay.fc_ok.eq(fc_tx.ok),
+             fc_tx.consume.eq(tx.replay.fc_consume),
++            fc_tx.admit_data.eq(tx.replay.admit_data),
++            fc_tx.admit.eq(tx.replay.admit),
++            tx.replay.admit_ok.eq(fc_tx.admit_ok),
+         ]
+         # Per-type delivery (Completions infinite: not tracked), narrow or wide.
+         self.comb += [
+diff --git a/litepcie/phy/soft/dll/flow_control.py b/litepcie/phy/soft/dll/flow_control.py
+index 6746e18..bc70ace 100644
+--- a/litepcie/phy/soft/dll/flow_control.py
++++ b/litepcie/phy/soft/dll/flow_control.py
+@@ -69,6 +69,12 @@ class FlowControlTX(LiteXModule):
+         self.tlp_data = Signal(9)  # i
+         self.ok       = Signal()   # o
+         self.consume  = Signal()   # i (Pulse)
++        # Non-Posted admission. A read accepted into the retry buffer with no credits sits at its head
++        # and a Completion behind it cannot pass, so Config stops. admit reserves the credits of a read
++        # that has entered the buffer and not yet been consumed; admit_ok is for the read now offered.
++        self.admit_data = Signal(9)  # i: data credits of the Non-Posted TLP offered.
++        self.admit      = Signal()   # i (Pulse): that TLP was accepted into the retry buffer.
++        self.admit_ok   = Signal()   # o: it fits in the credits still free.
+ 
+         # # #
+ 
+@@ -77,6 +83,9 @@ class FlowControlTX(LiteXModule):
+         self.consumed_hdr  = consumed_hdr  = Array(Signal(8)  for _ in range(3))
+         self.consumed_data = consumed_data = Array(Signal(12) for _ in range(3))
+         self.infinite      = infinite      = Array(Signal()   for _ in range(3))
++        # Non-Posted credits reserved by TLPs sitting in the retry buffer, not yet consumed.
++        self.reserved_hdr  = reserved_hdr  = Signal(8)
++        self.reserved_data = reserved_data = Signal(12)
+ 
+         for t in range(3):
+             self.sync += [
+@@ -110,6 +119,63 @@ class FlowControlTX(LiteXModule):
+         ]
+         self.sync += self.ok.eq(~self.reset & (infinite[self.tlp_type] | ((hdr_diff <= 128) & (data_diff <= 2048))))
+ 
++        # Release a reservation only when one exists. Posted and Completions are not reserved, and a
++        # consume of one of those must not wrap this counter.
++        # The header of the TLP being offered arrives from a FIFO in the same cycle, so it is captured
++        # and applied to the remainder a cycle later. stall keeps the next Non-Posted TLP out for that
++        # cycle. admit_ok itself only compares the registered remainder with the offered TLP.
++        release = Signal()
++        np_fc = Signal()
++        np_consume = Signal()
++        cap_admit    = Signal()
++        cap_data     = Signal(9)
++        cap_release  = Signal()
++        cap_rel_data = Signal(9)
++        stall        = Signal()
++        base_hdr     = Signal(8)
++        base_data    = Signal(12)
++        res_hdr_n    = Signal(8)
++        res_data_n   = Signal(12)
++        # Kept apart from the remainder update. Sharing that adder pulled the FIFO read and the
++        # transmit arbiter into one path that placement left at 63–68 MHz.
++        admit_hdr    = Signal(8, attr=[("keep", "true")])
++        admit_diff   = Signal(12, attr=[("keep", "true")])
++        self.comb += [
++            release.eq(self.consume & (self.tlp_type == FC_NP) & (reserved_hdr != 0)),
++            np_fc.eq((self.init | self.update) & (self.fc_type == FC_NP)),
++            np_consume.eq(self.consume & (self.tlp_type == FC_NP)),
++            res_hdr_n.eq(reserved_hdr + Mux(cap_admit, 1, 0) - Mux(cap_release, 1, 0)),
++            res_data_n.eq(reserved_data + Mux(cap_admit, cap_data, 0) - Mux(cap_release, cap_rel_data, 0)),
++            admit_hdr.eq(base_hdr - 1),
++            admit_diff.eq(base_data - self.admit_data),
++            self.admit_ok.eq(~self.reset & ~stall & (infinite[FC_NP] | ((admit_hdr <= 128) & (admit_diff <= 2048)))),
++        ]
++        self.sync += [
++            If(self.reset,
++                cap_admit.eq(0),
++                cap_data.eq(0),
++                cap_release.eq(0),
++                cap_rel_data.eq(0),
++                stall.eq(0),
++                reserved_hdr.eq(0),
++                reserved_data.eq(0),
++                base_hdr.eq(0),
++                base_data.eq(0),
++            ).Else(
++                cap_admit.eq(self.admit),
++                cap_data.eq(self.admit_data),
++                cap_release.eq(release),
++                cap_rel_data.eq(self.tlp_data),
++                stall.eq(self.admit),
++                reserved_hdr.eq(res_hdr_n),
++                reserved_data.eq(res_data_n),
++                base_hdr.eq(Mux(np_fc, self.fc_hdr, limit_hdr[FC_NP])
++                    - (consumed_hdr[FC_NP] + Mux(np_consume, 1, 0) + res_hdr_n)),
++                base_data.eq(Mux(np_fc, self.fc_data, limit_data[FC_NP])
++                    - (consumed_data[FC_NP] + Mux(np_consume, self.tlp_data, 0) + res_data_n)),
++            )
++        ]
++
+ # Flow Control RX ----------------------------------------------------------------------------------
+ 
+ class FlowControlRX(LiteXModule):
+diff --git a/litepcie/phy/soft/dll/retry.py b/litepcie/phy/soft/dll/retry.py
+index cdde305..a8ab306 100644
+--- a/litepcie/phy/soft/dll/retry.py
++++ b/litepcie/phy/soft/dll/retry.py
+@@ -15,7 +15,7 @@ from litex.gen import *
+ 
+ from litex.soc.interconnect import stream
+ 
+-from litepcie.phy.soft.dll.flow_control import tlp_credits
++from litepcie.phy.soft.dll.flow_control import tlp_credits, FC_NP
+ 
+ # Replay Buffer ------------------------------------------------------------------------------------
+ 
+@@ -36,6 +36,12 @@ class ReplayBuffer(LiteXModule):
+         self.fc_data    = Signal(9)   # o
+         self.fc_ok      = Signal()    # i: flow control allows it (registered, one cycle after fc_type).
+         self.fc_consume = Signal()    # o (Pulse): transmission started (not a replay).
++        # Non-Posted admission. admit_ok stays 1 when nothing drives it (tests, infinite credits).
++        # A Non-Posted TLP the link has no credits for is not stored: stored, it would sit at the head
++        # of this one buffer and a Completion behind it could not be sent.
++        self.admit_ok   = Signal(reset=1)  # i
++        self.admit      = Signal()         # o (Pulse): a Non-Posted TLP was accepted.
++        self.admit_data = Signal(9)        # o: its data credits.
+         self.pending    = Signal()    # o: TLPs transmitted and not acknowledged.
+         self.link_error = Signal()    # o (Pulse): REPLAY_NUM rollover.
+         self.replays    = Signal(16)  # o: replays count.
+@@ -57,13 +63,26 @@ class ReplayBuffer(LiteXModule):
+         self.sink_pipe = sink_pipe = ResetInserter()(stream.PipeValid([("data", 32*ndw)] + dws_layout))
+         if ndw > 1:
+             self.comb += sink_pipe.sink.dws.eq(self.sink.dws)
++        # Non-Posted admission is decided on the beat offered, before this pipe takes it. One beat
++        # accepted without credits would hold the pipe and the arbiter, and a Completion could not pass.
++        in_stmts, in_type, in_data = tlp_credits(self.sink.data)
++        np_head = Signal()
++        admit_beat = Signal()
++        self.comb += in_stmts
++        # Only the header of a Non-Posted TLP is gated. Later beats of that TLP have first
++        # clear, so they pass. Keeping a "inside this TLP" flag in the ready path made the
++        # flag's clear depend on this same ready, and that loop missed the link clock.
+         self.comb += [
++            np_head.eq(self.sink.first & (in_type == FC_NP)),
++            admit_beat.eq(Mux(np_head, self.admit_ok, 1)),
+             sink_pipe.reset.eq(self.reset),
+-            sink_pipe.sink.valid.eq(self.sink.valid & ~self.reset),
++            sink_pipe.sink.valid.eq(self.sink.valid & ~self.reset & admit_beat),
+             sink_pipe.sink.first.eq(self.sink.first),
+             sink_pipe.sink.last.eq(self.sink.last),
+             sink_pipe.sink.data.eq(self.sink.data),
+-            self.sink.ready.eq(sink_pipe.sink.ready & ~self.reset),
++            self.sink.ready.eq(sink_pipe.sink.ready & ~self.reset & admit_beat),
++            self.admit.eq(self.sink.valid & self.sink.ready & self.sink.first & (in_type == FC_NP)),
++            self.admit_data.eq(in_data),
+         ]
+         sink = sink_pipe.source
+ 
+diff --git a/litepcie/phy/soft/tl/core.py b/litepcie/phy/soft/tl/core.py
+index 1acc2bc..855c59d 100644
+--- a/litepcie/phy/soft/tl/core.py
++++ b/litepcie/phy/soft/tl/core.py
+@@ -27,6 +27,10 @@ from litepcie.phy.soft.tl.config_space import PCIeConfigSpace
+ CPL_STATUS_SC = 0b000
+ CPL_STATUS_UR = 0b001
+ 
++# One 4 KiB read (1024 DWs). The completion buffer is 2048 DWs and also holds the 3-DW headers,
++# so one such read fits and a second one does not. Smaller reads share the same budget.
++READ_BUDGET_DWS = 1024
++
+ def dw_bytes(b0, b1, b2, b3):
+     return Cat(b0, b1, b2, b3)
+ 
+@@ -53,6 +57,87 @@ class TLPArbiter(LiteXModule):
+             )
+         ]
+ 
++class MemoryReadBudget(LiteXModule):
++    """Pass TLPs through, but hold a Memory Read whose payload would exceed `budget` DWs still
++    outstanding. Completions are snooped, not consumed: each Completion with Data that the
++    receiver accepts returns its payload to the budget. The read is hidden (source.valid low)
++    while it is held, so a Completion or a Config reply can use the transmit path instead."""
++    def __init__(self, layout, budget=READ_BUDGET_DWS):
++        self.sink   = stream.Endpoint(layout)
++        self.source = stream.Endpoint(layout)
++        self.cpl_data  = Signal(32)
++        self.cpl_first = Signal()
++        self.cpl_last  = Signal()
++        self.cpl_beat  = Signal()  # i: a completion beat was accepted.
++        self.outstanding = Signal(max=budget + 1024 + 1)
++
++        # # #
++
++        data  = self.sink.data
++        fmt   = data[5:8]
++        typ   = data[0:5]
++        raw   = Signal(10)
++        length = Signal(11)
++        self.comb += [
++            raw.eq(Cat(data[24:32], data[16:18])),
++            length.eq(Mux(raw == 0, 1024, raw)),
++        ]
++        is_mrd = Signal()
++        self.comb += is_mrd.eq(self.sink.first & (typ == 0) & ~fmt[1])
++        hold = Signal()
++        self.comb += hold.eq(is_mrd & (self.outstanding + length > budget))
++        self.comb += [
++            self.sink.connect(self.source, omit={"valid", "ready"}),
++            self.source.valid.eq(self.sink.valid & ~hold),
++            self.sink.ready.eq(self.source.ready & ~hold),
++        ]
++
++        mrd_len    = Signal(11)
++        mrd_active = Signal()
++        cpl_len    = Signal(11)
++        cpl_data_f = Signal()
++        cpl_raw    = Signal(10)
++        cpl_length = Signal(11)
++        cpl_fmt    = self.cpl_data[5:8]
++        cpl_typ    = self.cpl_data[0:5]
++        is_cpld    = Signal()
++        self.comb += [
++            cpl_raw.eq(Cat(self.cpl_data[24:32], self.cpl_data[16:18])),
++            cpl_length.eq(Mux(cpl_raw == 0, 1024, cpl_raw)),
++            is_cpld.eq(self.cpl_first & (cpl_typ[1:5] == 0b0101) & cpl_fmt[1]),
++        ]
++        accepted = self.sink.valid & self.sink.ready
++        adding = Signal(11)
++        removing = Signal(11)
++        total = Signal(max=budget + 1024 + 1)
++        self.comb += [
++            adding.eq(Mux(accepted & self.sink.last & (mrd_active | is_mrd),
++                          Mux(self.sink.first, length, mrd_len), 0)),
++            removing.eq(Mux(self.cpl_beat & self.cpl_last & (cpl_data_f | is_cpld),
++                            Mux(self.cpl_first, cpl_length, cpl_len), 0)),
++            total.eq(self.outstanding + adding),
++        ]
++        self.sync += [
++            If(total >= removing,
++                self.outstanding.eq(total - removing)
++            ).Else(
++                self.outstanding.eq(0)
++            ),
++            If(accepted & self.sink.last,
++                mrd_active.eq(0),
++            ).Elif(accepted & self.sink.first,
++                mrd_active.eq(is_mrd),
++                mrd_len.eq(length),
++            ),
++            If(self.cpl_beat & self.cpl_last,
++                cpl_data_f.eq(0),
++            ).Elif(self.cpl_beat & self.cpl_first,
++                cpl_data_f.eq(is_cpld),
++                cpl_len.eq(cpl_length),
++            ),
++        ]
++
++
+ # Transaction Layer --------------------------------------------------------------------------------
+ 
+ class SoftTransactionLayer(LiteXModule):
+@@ -315,4 +400,18 @@ class SoftTransactionLayer(LiteXModule):
+         # MSI goes before LitePCIe: DMA keeps the stream busy and keeps running without the driver,
+         # an interrupt left to the gaps would be starved. It's a short TLP at a bounded rate, LitePCIe
+         # isn't starved in return.
+-        self.arbiter = TLPArbiter([cpl, msi_tlp, ep_sink], source)
++        # Memory reads wait here until the completion buffer can hold the reply. While a read is
++        # held, source.valid is low, so a Config completion on `cpl` is what the arbiter sends.
++        self.read_budget = read_budget = MemoryReadBudget([("data", 32)])
++        # The FIFO's input ready is a register, so the DLL's credit check does not reach the
++        # budget counter in the same cycle. Completions stay on the arbiter, ahead of this FIFO.
++        self.read_fifo = read_fifo = stream.SyncFIFO([("data", 32)], 4, buffered=True)
++        self.comb += [
++            ep_sink.connect(read_budget.sink),
++            read_budget.cpl_data.eq(sink_cpl.data),
++            read_budget.cpl_first.eq(sink_cpl.first),
++            read_budget.cpl_last.eq(sink_cpl.last),
++            read_budget.cpl_beat.eq(sink_cpl.valid & sink_cpl.ready),
++            read_budget.source.connect(read_fifo.sink),
++        ]
++        self.arbiter = TLPArbiter([cpl, msi_tlp, read_fifo.source], source)
+diff --git a/litepcie/phy/soft/tl/wide.py b/litepcie/phy/soft/tl/wide.py
+index 7190aa3..649a5f4 100644
+--- a/litepcie/phy/soft/tl/wide.py
++++ b/litepcie/phy/soft/tl/wide.py
+@@ -19,7 +19,7 @@ from litex.soc.interconnect import stream
+ 
+ from litepcie.common import phy_layout, msi_layout
+ from litepcie.phy.soft.tl.adapter import swap_dw
+-from litepcie.phy.soft.tl.core    import SoftTransactionLayer, TLPArbiter
++from litepcie.phy.soft.tl.core    import SoftTransactionLayer, TLPArbiter, MemoryReadBudget
+ 
+ def beat_layout(ndw):
+     return [("data", 32*ndw), ("dws", bits_for(ndw))]
+@@ -219,6 +219,22 @@ class WideTransactionLayer(LiteXModule):
+         # the inner Transaction Layer and never reach here, so a stalled application cannot block them.
+         self.ep_arbiter = TLPArbiter([sink_cpl, p_fwd, np_fwd], ep_source)
+ 
++        # Memory reads wait here until the completion buffer can hold the reply. A held read is
++        # not visible to the FSM, so a Config completion still goes out ahead of it.
++        self.read_budget = read_budget = MemoryReadBudget(beat_layout(ndw))
++        # Input ready is registered, so the credit check on the way out does not feed the
++        # budget counter. The FSM still takes a TL completion before whatever is in the FIFO.
++        self.read_fifo = read_fifo = stream.SyncFIFO(beat_layout(ndw), 4, buffered=True)
++        app_tx = read_fifo.source
++        self.comb += [
++            ep_sink.connect(read_budget.sink),
++            read_budget.cpl_data.eq(sink_cpl.data[:32]),
++            read_budget.cpl_first.eq(sink_cpl.first),
++            read_budget.cpl_last.eq(sink_cpl.last),
++            read_budget.cpl_beat.eq(sink_cpl.valid & sink_cpl.ready),
++            read_budget.source.connect(read_fifo.sink),
++        ]
++
+         # Transmitted TLPs: the TL's first, the grant held until the last beat.
+         self.tx_beats = tx_beats = DWsToBeats(ndw)
+         self.comb += tl.source.connect(tx_beats.sink)
+@@ -229,9 +245,9 @@ class WideTransactionLayer(LiteXModule):
+                 If(source.ready & ~tx_beats.source.last,
+                     NextState("TL")
+                 )
+-            ).Elif(ep_sink.valid,
+-                ep_sink.connect(source),
+-                If(source.ready & ~ep_sink.last,
++            ).Elif(app_tx.valid,
++                app_tx.connect(source),
++                If(source.ready & ~app_tx.last,
+                     NextState("EP")
+                 )
+             )
+@@ -243,7 +259,7 @@ class WideTransactionLayer(LiteXModule):
+             )
+         )
+         tx_fsm.act("EP",
+-            ep_sink.connect(source),
++            app_tx.connect(source),
+             If(source.valid & source.ready & source.last,
+                 NextState("IDLE")
+             )
+diff --git a/test/test_soft_dll_replay.py b/test/test_soft_dll_replay.py
+index 78d46fb..b485f0c 100644
+--- a/test/test_soft_dll_replay.py
++++ b/test/test_soft_dll_replay.py
+@@ -11,7 +11,7 @@ from migen.sim import passive
+ 
+ from litex.gen import *
+ 
+-from litepcie.phy.soft.dll.flow_control import FlowControlTX, FC_P, FC_NP
++from litepcie.phy.soft.dll.flow_control import FlowControlTX, FC_P, FC_NP, FC_CPL
+ from litepcie.phy.soft.dll.retry        import ReplayBuffer
+ 
+ MWR = 0x01000040 # 1 DW Memory Write:  Posted,     1 data credit.
+@@ -28,6 +28,9 @@ class DUT(LiteXModule):
+             fc.tlp_data.eq(replay.fc_data),
+             replay.fc_ok.eq(fc.ok),
+             fc.consume.eq(replay.fc_consume),
++            fc.admit_data.eq(replay.admit_data),
++            fc.admit.eq(replay.admit),
++            replay.admit_ok.eq(fc.admit_ok),
+         ]
+ 
+ def send(dut, tlps):
+@@ -131,6 +134,32 @@ class TestCredits(unittest.TestCase):
+             self.assertEqual((yield dut.fc.consumed_hdr[FC_P]), 2)
+         self.run_dut(script)
+ 
++    def test_np_stays_out_so_a_completion_can_pass(self):
++        # No Non-Posted credits. The read must not occupy the retry buffer: a Completion offered
++        # in its place is stored and transmitted. Header credits of 0 with non-zero data credits
++        # are finite (0/0 would be infinite).
++        CPL = 0x0000000a
++        def script(dut, started):
++            yield from set_limit(dut, FC_CPL, hdr=0, data=0)  # Infinite, as an endpoint advertises.
++            yield from set_limit(dut, FC_NP, hdr=0, data=1)
++            yield dut.replay.sink.valid.eq(1)
++            yield dut.replay.sink.first.eq(1)
++            yield dut.replay.sink.last.eq(0)
++            yield dut.replay.sink.data.eq(MRD)
++            for _ in range(20):
++                yield
++                self.assertFalse((yield dut.replay.sink.ready))
++            yield dut.replay.sink.data.eq(CPL)
++            yield dut.replay.sink.last.eq(1)
++            yield
++            while not (yield dut.replay.sink.ready):
++                yield
++            yield dut.replay.sink.valid.eq(0)
++            for _ in range(40):
++                yield
++            self.assertEqual([s[1] for s in started], [CPL])
++        self.run_dut(script)
++
+ class TestReplayCapacity(unittest.TestCase):
+     def check(self, sizes, depth=16):
+         """Unacknowledged TLPs of given DW counts, offered without pause: never more DWs accepted than
+diff --git a/test/test_soft_tl.py b/test/test_soft_tl.py
+index 70d79df..105aeb8 100644
+--- a/test/test_soft_tl.py
++++ b/test/test_soft_tl.py
+@@ -10,7 +10,7 @@ from migen import *
+ 
+ from litepcie.phy.soft.tl.adapter      import TXAdapter, RXAdapter
+ from litepcie.phy.soft.tl.config_space import PCIeConfigSpace
+-from litepcie.phy.soft.tl.core         import SoftTransactionLayer
++from litepcie.phy.soft.tl.core         import SoftTransactionLayer, MemoryReadBudget
+ from litepcie.phy.soft.tl.wide         import WideTransactionLayer
+ 
+ MSI_CTRL   = 0x48
+@@ -380,7 +380,9 @@ class TestSoftTL(unittest.TestCase):
+             yield dut.ep_sink.valid.eq(1)
+             index = 0
+             while True:
+-                yield dut.ep_sink.data.eq(0x40000000 | index)
++                # 0x40 in the first byte makes this a Memory Write. A length in that word would
++                # otherwise be counted against the completion budget and the stream would stop.
++                yield dut.ep_sink.data.eq((0x40000040 if index == 0 else 0x40000000) | index)
+                 yield dut.ep_sink.first.eq(index == 0)
+                 yield dut.ep_sink.last.eq(index == 3)
+                 yield
+@@ -417,3 +419,85 @@ class TestSoftTL(unittest.TestCase):
+             self.assertTrue(all(len(t) == 4 for t in msis + eps))
+             self.assertGreater(len(eps), 50)
+         run_simulation(dut, [generator(), collect(), ep()])
++
++    def test_read_budget_holds_the_next_read(self):
++        # budget of 4 DWs. The first 4-DW read passes. The next one stays invisible until a
++        # Completion with Data of 4 DWs is accepted, and a Config completion can go out meanwhile.
++        dut = SoftTransactionLayer(bar0_mask=0xfff00000)
++        budget = MemoryReadBudget([("data", 32)], budget=4)
++        out = []
++        def run_budget():
++            def beat(dw, first, last):
++                yield budget.sink.valid.eq(1)
++                yield budget.sink.data.eq(dw)
++                yield budget.sink.first.eq(first)
++                yield budget.sink.last.eq(last)
++                yield
++                while not ((yield budget.sink.ready) and (yield budget.sink.valid)):
++                    yield
++                yield budget.sink.valid.eq(0)
++            yield budget.source.ready.eq(1)
++            # Length 4, Memory Read.
++            for i, dw in enumerate([0x04000000, 0x00000000, 0x10000000]):
++                yield from beat(dw, i == 0, i == 2)
++            yield budget.sink.valid.eq(1)
++            yield budget.sink.data.eq(0x04000000)
++            yield budget.sink.first.eq(1)
++            yield budget.sink.last.eq(0)
++            for _ in range(10):
++                yield
++                self.assertFalse((yield budget.source.valid))
++            # Completion with Data, length 4, accepted by whoever is snooped.
++            yield budget.cpl_data.eq(0x0400004a)
++            yield budget.cpl_first.eq(1)
++            yield budget.cpl_last.eq(0)
++            yield budget.cpl_beat.eq(1)
++            yield
++            yield budget.cpl_first.eq(0)
++            yield budget.cpl_last.eq(1)
++            yield
++            yield budget.cpl_beat.eq(0)
++            for _ in range(10):
++                if (yield budget.source.valid):
++                    break
++                yield
++            self.assertTrue((yield budget.source.valid), "the held read did not proceed")
++            self.assertEqual((yield budget.source.data), 0x04000000)
++        run_simulation(budget, run_budget())
++
++        # On the layer: a 1024-DW read fills the budget, the next read is held, Config still completes.
++        mrd = [0x00000000, 0x00000010, 0x20000000]  # length 0 encodes 1024 DWs.
++        cfg = [0x01000004, 0x0f000000, 0x00000000]
++        tx = []
++        def layer():
++            yield dut.source.ready.eq(1)
++            for n in range(2):
++                for i, dw in enumerate(mrd):
++                    yield dut.ep_sink.valid.eq(1)
++                    yield dut.ep_sink.data.eq(dw)
++                    yield dut.ep_sink.first.eq(i == 0)
++                    yield dut.ep_sink.last.eq(i == len(mrd) - 1)
++                    yield
++                    if n == 0:
++                        while not (yield dut.ep_sink.ready):
++                            yield
++                    else:
++                        for _ in range(5):
++                            yield
++                            self.assertFalse((yield dut.ep_sink.ready))
++                        break
++            yield dut.sink_np.valid.eq(1)
++            for i, dw in enumerate(cfg):
++                yield dut.sink_np.data.eq(dw)
++                yield dut.sink_np.first.eq(i == 0)
++                yield dut.sink_np.last.eq(i == len(cfg) - 1)
++                yield
++                while not (yield dut.sink_np.ready):
++                    yield
++            yield dut.sink_np.valid.eq(0)
++            for _ in range(40):
++                if (yield dut.source.valid) and (yield dut.source.ready):
++                    tx.append((yield dut.source.data))
++                yield
++            self.assertTrue(any((w & 0xff) == 0x4a for w in tx), "config completion did not pass the held read")
++        run_simulation(dut, layer())
