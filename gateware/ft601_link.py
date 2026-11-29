@@ -33,15 +33,36 @@ class FT601CpuLink(Module, AutoCSR):
             CSRField("rx_valid", size=1, description="rx holds a word."),
         ])
 
+        # The disk DMA owns the pipes while a read is in flight. Its valid
+        # stays high until ready, which a one-cycle CSR strobe does not: that
+        # strobe drops the word when the write FIFO is busy between the
+        # firmware's ready check and the write.
+        self.dma_grant    = Signal()
+        self.dma_tx_data  = Signal(32)
+        self.dma_tx_valid = Signal()
+        self.dma_tx_ready = Signal()
+        self.dma_rx_data  = Signal(32)
+        self.dma_rx_valid = Signal()
+        self.dma_rx_ready = Signal()
+
         # # #
 
         self.comb += [
-            phy.sink.data.eq(bswap32(self.tx.storage)),
-            phy.sink.valid.eq(self.tx.re),
-            self.status.fields.tx_ready.eq(phy.sink.ready),
-            self.rx.status.eq(bswap32(phy.source.data)),
-            # CSRStatus.we is the read strobe: the value returned is the
-            # current head, and the pop is visible to the next read.
-            phy.source.ready.eq(self.rx.we),
-            self.status.fields.rx_valid.eq(phy.source.valid),
+            If(self.dma_grant,
+                phy.sink.data.eq(bswap32(self.dma_tx_data)),
+                phy.sink.valid.eq(self.dma_tx_valid),
+                self.dma_tx_ready.eq(phy.sink.ready),
+                self.dma_rx_data.eq(bswap32(phy.source.data)),
+                self.dma_rx_valid.eq(phy.source.valid),
+                phy.source.ready.eq(self.dma_rx_ready),
+            ).Else(
+                phy.sink.data.eq(bswap32(self.tx.storage)),
+                phy.sink.valid.eq(self.tx.re),
+                self.status.fields.tx_ready.eq(phy.sink.ready),
+                self.rx.status.eq(bswap32(phy.source.data)),
+                # CSRStatus.we is the read strobe: the value returned is the
+                # current head, and the pop is visible to the next read.
+                phy.source.ready.eq(self.rx.we),
+                self.status.fields.rx_valid.eq(phy.source.valid),
+            ),
         ]

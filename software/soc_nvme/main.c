@@ -249,14 +249,6 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 
 static uint32_t disk_blocks;
 
-static int ft_send_word(uint32_t w)
-{
-	if (!(ft601_status_read() & FT_TX_READY))
-		return -1;
-	ft601_tx_write(w);
-	return 0;
-}
-
 static int ft_recv_word(uint32_t *w, unsigned spins)
 {
 	while (spins--) {
@@ -306,48 +298,86 @@ static void ft_poll(void)
 	}
 }
 
-static int ft_read_blocks(uint32_t lba, uint32_t nblocks, uint32_t *dst)
-{
-	unsigned nwords = nblocks * (BLOCK_SIZE / 4);
-	unsigned i;
-	uint32_t hdr[4];
+/* Page chunks gathered by serve_read, then handed to the disk DMA. The PRP
+ * walk uses the slow host DMA, so it has to finish before any chunk is pushed:
+ * the two engines must not both own a transfer. */
+#define FT_MAX_CHUNKS 32
+/* 4 KiB in one USB read came back with the last dwords slipped. 2 KiB reads
+ * compare equal to the image, so a page is two of those. */
+#define FT_CHUNK_BYTES 2048
+static struct {
+	uint64_t addr;
+	uint32_t lba;
+	uint32_t nblk;
+} ft_q[FT_MAX_CHUNKS];
+static int ft_qn;
 
-	if (ft_send_word(FT_MAGIC) || ft_send_word(FT_OP_READ) ||
-	    ft_send_word(lba) || ft_send_word(nblocks))
-		return -1;
-	for (i = 0; i < 4; i++) {
-		if (ft_recv_word(&hdr[i], 250000)) {
-			ft_drain();
+#define DISK_DMA_BUSY  (1u << 0)
+#define DISK_DMA_ERROR (1u << 2)
+
+static int disk_slots(void)
+{
+	return (disk_dma_status_read() >> 3) & 7;
+}
+
+static int disk_dma_push(uint64_t addr, uint32_t lba, uint32_t nblocks)
+{
+	unsigned spins = 0;
+
+	while (disk_slots() == 0) {
+		if (disk_dma_status_read() & DISK_DMA_ERROR)
+			return -1;
+		if (ctrl_stopping() || ++spins > 2000000u) {
+			disk_dma_cancel_write(1);
 			return -1;
 		}
 	}
-	if (hdr[0] != FT_MAGIC || hdr[1] != FT_OP_DATA ||
-	    hdr[2] != lba || hdr[3] != nblocks) {
-		ft_drain();
-		return -1;
-	}
-	for (i = 0; i < nwords; i++) {
-		if (ft_recv_word(&dst[i], 250000)) {
-			ft_drain();
+	disk_dma_addr_lo_write((uint32_t)addr);
+	disk_dma_addr_hi_write((uint32_t)(addr >> 32));
+	disk_dma_lba_write(lba);
+	disk_dma_nblocks_write(nblocks);
+	disk_dma_push_write(1);
+	return 0;
+}
+
+static int disk_dma_wait(void)
+{
+	unsigned spins = 0;
+
+	while (disk_dma_status_read() & DISK_DMA_BUSY) {
+		if (disk_dma_status_read() & DISK_DMA_ERROR) {
+			disk_dma_cancel_write(1);
+			return -1;
+		}
+		if (ctrl_stopping() || ++spins > 5000000u) {
+			disk_dma_cancel_write(1);
 			return -1;
 		}
 	}
+	if (disk_dma_status_read() & DISK_DMA_ERROR)
+		return -1;
 	return 0;
 }
 
 static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
 {
-	uint32_t lba, nblk;
-
 	if ((disk_off | nbytes) & (BLOCK_SIZE - 1))
 		return -1;
 	if (nbytes == 0 || nbytes > 4096)
 		return -1;
-	lba  = disk_off / BLOCK_SIZE;
-	nblk = nbytes / BLOCK_SIZE;
-	if (ft_read_blocks(lba, nblk, idbuf))
-		return -1;
-	return host_write(addr, idbuf, nbytes / 4);
+	while (nbytes) {
+		unsigned n = nbytes > FT_CHUNK_BYTES ? FT_CHUNK_BYTES : nbytes;
+		if (ft_qn >= FT_MAX_CHUNKS)
+			return -1;
+		ft_q[ft_qn].addr = addr;
+		ft_q[ft_qn].lba  = disk_off / BLOCK_SIZE;
+		ft_q[ft_qn].nblk = n / BLOCK_SIZE;
+		ft_qn++;
+		addr     += n;
+		disk_off += n;
+		nbytes   -= n;
+	}
+	return 0;
 }
 #else
 static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
@@ -678,7 +708,24 @@ static void process_io(void)
 
 	switch (opcode) {
 	case 0x02: /* Read */
+#ifdef DISK_BACKEND_FT601
+		ft_qn = 0;
+#endif
 		status = serve_read(slba, nblk, prp1, prp2);
+#ifdef DISK_BACKEND_FT601
+		if (status == SC_SUCCESS) {
+			int i;
+			for (i = 0; i < ft_qn; i++) {
+				if (disk_dma_push(ft_q[i].addr, ft_q[i].lba, ft_q[i].nblk)) {
+					disk_dma_cancel_write(1);
+					status = SC_DATA_XFER_ERROR;
+					break;
+				}
+			}
+			if (status == SC_SUCCESS && disk_dma_wait())
+				status = SC_DATA_XFER_ERROR;
+		}
+#endif
 		break;
 	case 0x00: /* Flush: nothing to do on a read-only volume */
 		break;
@@ -759,6 +806,9 @@ static void controller_disable(void)
 	 * programs its own queues. Clearing RDY first would let that Identify
 	 * race the reset. */
 	host_dma_cancel_write(1);
+#ifdef DISK_BACKEND_FT601
+	disk_dma_cancel_write(1);
+#endif
 	for (i = 0; i < 1000; i++)
 		(void)NVME_REG(REG_CSTS);
 	NVME_REG(REG_CSTS) = 0;

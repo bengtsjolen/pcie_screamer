@@ -171,5 +171,13 @@ a boot on a machine that is both the NVMe host and the USB host off the 60 s
 admin timeout. Start the server (it uses libftd3xx if present, otherwise
 libusb on interface 1, endpoints 0x02/0x82), then rescan the Squirrel's bridge.
 
+Disk data does not pass through the CPU. `DiskReadDMA` queues the chunks
+and posts them to host memory as 128-byte Memory Writes. At most two FT601
+reads are outstanding, in 2 KiB chunks, because a longer run of headers
+holds the bus until the payload times out. A 64 MiB direct read of this
+path measured 5.3 MB/s and matched the image. The earlier one-word path
+measured 1.3 MB/s. The target is still 50 MB/s, and closer to 200 MB/s if
+the payload stream does not turn around between chunks.
+
 The ROM bitstream (`python soc_nvme_squirrel.py --build`, no `--ft601`) is
 unchanged and remains the in-bitstream test case.

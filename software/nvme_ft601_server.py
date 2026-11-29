@@ -342,6 +342,8 @@ def serve(dev, image):
     while not dev.write(pack_hello(nblocks)):
         time.sleep(0.2)
     print(f"serving {nblocks} blocks ({len(image)} bytes)", flush=True)
+    # The FPGA may send up to four READ headers before any reply. Answer
+    # them in the order they arrive; the engine matches DATA to that order.
     # A dropped word used to shift every later header (the opcode showed up
     # where the magic should be) and the rest of the read failed. Scan for
     # the magic instead of assuming each 16-byte chunk is aligned.

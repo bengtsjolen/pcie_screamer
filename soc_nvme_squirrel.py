@@ -42,6 +42,7 @@ from gateware.pcie_host_dma import PCIeHostDMA
 from gateware.disk_image import build_fat12_image, image_to_words
 from gateware.ft601 import FT601Sync
 from gateware.ft601_link import FT601CpuLink
+from gateware.disk_read_dma import DiskReadDMA
 
 from platforms.pcie_squirrel import Platform
 
@@ -209,12 +210,24 @@ class SoCNVMeSquirrel(SoCCore):
 
         # Disk backing store -----------------------------------------------------------------
         if backend == "ft601":
-            # Small TX FIFO: requests are 4 words. Deep RX FIFO: one 4 KiB
-            # reply plus its header has to land before the CPU drains it.
+            # TX holds a handful of 16-byte READ headers. RX has to absorb
+            # four 4 KiB replies while the PCIe writer drains the previous one.
             self.submodules.usb_phy = FT601Sync(
                 platform.request("usb_fifo"), dw=32, timeout=256,
-                read_fifo_depth=2048, write_fifo_depth=64)
-            self.submodules.ft601 = FT601CpuLink(self.usb_phy)
+                read_fifo_depth=8192, write_fifo_depth=64)
+            self.submodules.ft601 = cpu_link = FT601CpuLink(self.usb_phy)
+            self.submodules.disk_dma = disk_dma = DiskReadDMA(endpoint)
+            self.comb += [
+                cpu_link.dma_grant.eq(disk_dma.active),
+                cpu_link.dma_tx_data.eq(disk_dma.usb_tx_data),
+                cpu_link.dma_tx_valid.eq(disk_dma.usb_tx_valid),
+                disk_dma.usb_tx_ready.eq(cpu_link.dma_tx_ready),
+                disk_dma.usb_rx_data.eq(cpu_link.dma_rx_data),
+                disk_dma.usb_rx_valid.eq(cpu_link.dma_rx_valid),
+                cpu_link.dma_rx_ready.eq(disk_dma.usb_rx_ready),
+                disk_dma.requester_id.eq(pcie_phy.id),
+                self.usb_phy.hold_read.eq(disk_dma.active),
+            ]
             self.add_constant("DISK_BACKEND_FT601", 1)
         else:
             if disk_image is None:

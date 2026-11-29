@@ -1,0 +1,407 @@
+#
+# Disk read path for the FT601-backed NVMe endpoint.
+#
+# Firmware queues up to four page chunks. The engine keeps that many USB
+# reads outstanding and streams each reply out as posted Memory Writes.
+# Payload is not staged in a second BRAM: a small FIFO crosses from the
+# USB receive FSM to the PCIe writer, which is the double buffer. Four
+# outstanding requests is the same depth the crossbar already allows.
+#
+# PCIe writes are 128-byte TLPs (32 dwords), split so a TLP never crosses
+# a 4 KiB boundary and so the dword count is even, except a one-dword tail.
+# The 64-bit packetizer on the Squirrel (litepcie aceef74) consumes an even
+# write as beats of {dword[2i+1], dword[2i]} with first/last around them.
+# A one-dword write is a single beat in dat[31:0], which is the path the
+# existing host DMA already uses.
+#
+# USB words are logical little-endian. FT601CpuLink swaps them on the wire.
+#
+# The receive parser stays aligned by ignoring every word that is not the
+# header of the oldest outstanding request. A leftover payload, a pad word,
+# or a DATA header for a different LBA is skipped. The next command therefore
+# finds its own reply instead of treating the leftover as a fatal mismatch.
+
+from migen import *
+
+from litex.soc.interconnect import stream
+from litex.soc.interconnect.csr import *
+
+
+FT_MAGIC = 0x314D564E
+FT_OP_READ = 2
+FT_OP_DATA = 3
+# Filler inserted on the IN pins, after the link's byte swap.
+FT_PAD = 0x55556666
+SLOTS = 4
+MAX_BLOCKS = 8
+WORDS_PER_BLOCK = 128
+MAX_TLP_DWORDS = 32
+
+
+class DiskReadDMA(Module, AutoCSR):
+    """Queue NVMe read chunks and move them FT601 → host memory.
+
+    CSRs, all latched by ``push``:
+
+      * ``addr_lo`` / ``addr_hi`` : host byte address (dword aligned).
+      * ``lba``                    : first logical block.
+      * ``nblocks``                : 1..8 blocks of 512 bytes.
+      * ``push``                   : enqueue. Ignored while four chunks are queued.
+      * ``cancel``                 : drop the queue and return to idle.
+      * ``status``                 : busy, done, error, and free slot count.
+    """
+
+    def __init__(self, endpoint, timeout_cycles=10_000_000):
+        self.port = port = endpoint.crossbar.get_master_port(write_only=True)
+        adr_width = len(port.source.adr)
+
+        self.addr_lo  = CSRStorage(32)
+        self.addr_hi  = CSRStorage(32)
+        self.lba      = CSRStorage(32)
+        self.nblocks  = CSRStorage(8)
+        self.push     = CSRStorage(1)
+        self.cancel   = CSRStorage(1)
+        self.status   = CSRStatus(fields=[
+            CSRField("busy",  size=1, description="A queued chunk has not finished."),
+            CSRField("done",  size=1, description="Idle after a transfer that did not fail."),
+            CSRField("error", size=1, description="The last attempt failed."),
+            CSRField("slots", size=3, description="How many chunks can still be pushed."),
+        ])
+        self.requester_id = Signal(16)
+
+        self.usb_tx_data  = Signal(32)
+        self.usb_tx_valid = Signal()
+        self.usb_tx_ready = Signal()
+        self.usb_rx_data  = Signal(32)
+        self.usb_rx_valid = Signal()
+        self.usb_rx_ready = Signal()
+        self.active       = Signal()
+
+        # # #
+
+        lba_q  = Array(Signal(32) for _ in range(SLOTS))
+        nblk_q = Array(Signal(4)  for _ in range(SLOTS))
+        addr_q = Array(Signal(64) for _ in range(SLOTS))
+        wptr   = Signal(max=SLOTS)
+        iptr   = Signal(max=SLOTS)
+        rxptr  = Signal(max=SLOTS)
+        rptr   = Signal(max=SLOTS)
+        count  = Signal(max=SLOTS + 1)
+        pending_issue = Signal(max=SLOTS + 1)
+        inflight = Signal(max=SLOTS + 1)
+
+        push_fire = Signal()
+        tx_done   = Signal()
+        rx_done   = Signal()
+        retire    = Signal()
+        bad       = Signal()
+        abort     = Signal()
+        error     = Signal()
+        done      = Signal()
+
+        # `bad` is raised by the receive FSM. Register it before it feeds back
+        # into that FSM, or the cancel path is a combinatorial loop.
+        self.sync += abort.eq((self.cancel.re & self.cancel.storage) | bad)
+
+        self.comb += [
+            push_fire.eq(self.push.re & self.push.storage & ~abort &
+                         (count < SLOTS) &
+                         (self.nblocks.storage != 0) &
+                         (self.nblocks.storage <= MAX_BLOCKS)),
+            self.active.eq(count != 0),
+            self.status.fields.busy.eq(self.active),
+            self.status.fields.done.eq(done),
+            self.status.fields.error.eq(error),
+            self.status.fields.slots.eq(SLOTS - count),
+        ]
+
+        self.sync += [
+            If(abort,
+                count.eq(0),
+                pending_issue.eq(0),
+                inflight.eq(0),
+                wptr.eq(0),
+                iptr.eq(0),
+                rxptr.eq(0),
+                rptr.eq(0),
+                error.eq(1),
+                done.eq(0),
+            ).Else(
+                count.eq(count + push_fire - retire),
+                pending_issue.eq(pending_issue + push_fire - tx_done),
+                inflight.eq(inflight + tx_done - rx_done),
+                If(push_fire,
+                    wptr.eq(wptr + 1),
+                    error.eq(0),
+                ),
+                If(tx_done, iptr.eq(iptr + 1)),
+                If(rx_done, rxptr.eq(rxptr + 1)),
+                If(retire,  rptr.eq(rptr + 1)),
+                If(~self.active & ~error, done.eq(1)),
+                If(push_fire, done.eq(0)),
+            ),
+        ]
+        for i in range(SLOTS):
+            self.sync += If(push_fire & (wptr == i),
+                lba_q[i].eq(self.lba.storage),
+                nblk_q[i].eq(self.nblocks.storage),
+                addr_q[i].eq(Cat(self.addr_lo.storage, self.addr_hi.storage)),
+            )
+
+        # Payload words waiting to become PCIe beats. One 4 KiB chunk fits.
+        self.submodules.fifo = fifo = ResetInserter()(
+            stream.SyncFIFO([("data", 32)], 1024))
+        self.comb += fifo.reset.eq(abort)
+
+        # Transmit -------------------------------------------------------------------------------
+        tx_word = Signal(2)
+        tx_lba  = Signal(32)
+        tx_nblk = Signal(4)
+        self.comb += [
+            tx_lba.eq(lba_q[iptr]),
+            tx_nblk.eq(nblk_q[iptr]),
+        ]
+        self.submodules.tx = tx = FSM(reset_state="IDLE")
+        tx.act("IDLE",
+            If(abort,
+                NextState("IDLE"),
+            # Two headers is the most the FT601 bus can have in flight. The
+            # host writes each payload before it reads the next header, and
+            # a longer run of headers keeps the bus in write until that
+            # payload times out.
+            ).Elif((pending_issue != 0) & (inflight < 2),
+                NextValue(tx_word, 0),
+                NextState("SEND"),
+            )
+        )
+        tx.act("SEND",
+            self.usb_tx_valid.eq(1),
+            Case(tx_word, {
+                0: self.usb_tx_data.eq(FT_MAGIC),
+                1: self.usb_tx_data.eq(FT_OP_READ),
+                2: self.usb_tx_data.eq(tx_lba),
+                3: self.usb_tx_data.eq(tx_nblk),
+            }),
+            If(abort,
+                NextState("IDLE"),
+            ).Elif(self.usb_tx_ready,
+                If(tx_word == 3,
+                    tx_done.eq(1),
+                    NextState("IDLE"),
+                ).Else(
+                    NextValue(tx_word, tx_word + 1),
+                ),
+            )
+        )
+
+        # Receive --------------------------------------------------------------------------------
+        hdr_lba  = Signal(32)
+        pay_left = Signal(11)
+        rx_wait  = Signal(max=timeout_cycles)
+        self.submodules.rx = rx = FSM(reset_state="HUNT")
+
+        # A magic word always starts a header attempt, including when it
+        # arrives where an opcode or length was expected. Anything else that
+        # is not the oldest request's DATA header is consumed and ignored.
+        rx.act("HUNT",
+            If(abort,
+                NextState("HUNT"),
+            ).Elif(inflight != 0,
+                self.usb_rx_ready.eq(1),
+                If(self.usb_rx_valid,
+                    NextValue(rx_wait, 0),
+                    If(self.usb_rx_data == FT_MAGIC,
+                        NextState("OP"),
+                    ),
+                ).Elif(rx_wait == timeout_cycles - 1,
+                    bad.eq(1),
+                ).Else(
+                    NextValue(rx_wait, rx_wait + 1),
+                ),
+            )
+        )
+        rx.act("OP",
+            self.usb_rx_ready.eq(1),
+            If(abort,
+                NextState("HUNT"),
+            ).Elif(self.usb_rx_valid,
+                NextValue(rx_wait, 0),
+                If(self.usb_rx_data == FT_OP_DATA,
+                    NextState("LBA"),
+                ).Elif(self.usb_rx_data == FT_MAGIC,
+                    NextState("OP"),
+                ).Else(
+                    NextState("HUNT"),
+                ),
+            ).Elif(rx_wait == timeout_cycles - 1,
+                bad.eq(1),
+                NextState("HUNT"),
+            ).Else(
+                NextValue(rx_wait, rx_wait + 1),
+            )
+        )
+        rx.act("LBA",
+            self.usb_rx_ready.eq(1),
+            If(abort,
+                NextState("HUNT"),
+            ).Elif(self.usb_rx_valid,
+                NextValue(rx_wait, 0),
+                If(self.usb_rx_data == FT_MAGIC,
+                    NextState("OP"),
+                ).Else(
+                    NextValue(hdr_lba, self.usb_rx_data),
+                    NextState("NBLK"),
+                ),
+            ).Elif(rx_wait == timeout_cycles - 1,
+                bad.eq(1),
+                NextState("HUNT"),
+            ).Else(
+                NextValue(rx_wait, rx_wait + 1),
+            )
+        )
+        rx.act("NBLK",
+            self.usb_rx_ready.eq(1),
+            If(abort,
+                NextState("HUNT"),
+            ).Elif(self.usb_rx_valid,
+                NextValue(rx_wait, 0),
+                If(self.usb_rx_data == FT_MAGIC,
+                    NextState("OP"),
+                ).Elif((self.usb_rx_data != nblk_q[rxptr]) |
+                       (hdr_lba != lba_q[rxptr]),
+                    NextState("HUNT"),
+                ).Else(
+                    NextValue(pay_left, nblk_q[rxptr] << 7),
+                    NextState("PAY"),
+                ),
+            ).Elif(rx_wait == timeout_cycles - 1,
+                bad.eq(1),
+                NextState("HUNT"),
+            ).Else(
+                NextValue(rx_wait, rx_wait + 1),
+            )
+        )
+        rx.act("PAY",
+            self.usb_rx_ready.eq(fifo.sink.ready),
+            fifo.sink.valid.eq(self.usb_rx_valid),
+            fifo.sink.data.eq(self.usb_rx_data),
+            If(abort,
+                NextState("HUNT"),
+            ).Elif(self.usb_rx_valid & fifo.sink.ready,
+                NextValue(rx_wait, 0),
+                If(pay_left == 1,
+                    rx_done.eq(1),
+                    NextState("HUNT"),
+                ).Else(
+                    NextValue(pay_left, pay_left - 1),
+                ),
+            ).Elif(rx_wait == timeout_cycles - 1,
+                bad.eq(1),
+                NextState("HUNT"),
+            ).Else(
+                NextValue(rx_wait, rx_wait + 1),
+            )
+        )
+
+        # Posted writes --------------------------------------------------------------------------
+        # `n` is the dword count of the TLP about to be issued. Even, or exactly 1.
+        addr       = Signal(64)
+        words_left = Signal(11)
+        room       = Signal(11)
+        cap        = Signal(11)
+        n_tlp      = Signal(6)
+        lo         = Signal(32)
+        hi         = Signal(32)
+        beat       = Signal(5)
+        beats      = Signal(5)
+        single     = Signal()
+
+        self.comb += [
+            If(addr[0:12] == 0,
+                room.eq(1024),
+            ).Else(
+                room.eq((0x1000 - addr[0:12]) >> 2),
+            ),
+            cap.eq(Mux(words_left < room, words_left, room)),
+            If(cap > MAX_TLP_DWORDS,
+                n_tlp.eq(MAX_TLP_DWORDS),
+            ).Elif((cap > 1) & cap[0],
+                n_tlp.eq(cap - 1),
+            ).Else(
+                n_tlp.eq(cap),
+            ),
+        ]
+
+        self.comb += [
+            port.source.channel.eq(port.channel),
+            port.source.we.eq(1),
+            port.source.req_id.eq(self.requester_id),
+            port.source.adr.eq(addr[:adr_width]),
+            port.sink.ready.eq(1),
+        ]
+
+        self.submodules.pcie = pcie = FSM(reset_state="IDLE")
+        pcie.act("IDLE",
+            If(fifo.source.valid & ~abort,
+                NextValue(words_left, nblk_q[rptr] << 7),
+                NextValue(addr, addr_q[rptr]),
+                NextState("PLAN"),
+            )
+        )
+        pcie.act("PLAN",
+            If(abort | (n_tlp == 0),
+                NextState("IDLE"),
+            ).Else(
+                NextValue(single, n_tlp == 1),
+                NextValue(beats, n_tlp >> 1),
+                NextValue(beat, 0),
+                NextState("TAKE0"),
+            )
+        )
+        pcie.act("TAKE0",
+            fifo.source.ready.eq(1),
+            If(abort,
+                NextState("IDLE"),
+            ).Elif(fifo.source.valid,
+                NextValue(lo, fifo.source.data),
+                If(single,
+                    NextState("FIRE"),
+                ).Else(
+                    NextState("TAKE1"),
+                ),
+            )
+        )
+        pcie.act("TAKE1",
+            fifo.source.ready.eq(1),
+            If(abort,
+                NextState("IDLE"),
+            ).Elif(fifo.source.valid,
+                NextValue(hi, fifo.source.data),
+                NextState("FIRE"),
+            )
+        )
+        pcie.act("FIRE",
+            port.source.valid.eq(1),
+            port.source.len.eq(Mux(single, 1, n_tlp)),
+            port.source.first.eq(beat == 0),
+            port.source.last.eq(Mux(single, 1, beat == (beats - 1))),
+            port.source.dat.eq(Mux(single, lo, Cat(lo, hi))),
+            If(abort,
+                NextState("IDLE"),
+            ).Elif(port.source.ready,
+                If(single | (beat == (beats - 1)),
+                    NextValue(addr, addr + (n_tlp << 2)),
+                    NextValue(words_left, words_left - n_tlp),
+                    If(words_left == n_tlp,
+                        retire.eq(1),
+                        NextState("IDLE"),
+                    ).Else(
+                        NextState("PLAN"),
+                    ),
+                ).Else(
+                    NextValue(beat, beat + 1),
+                    NextState("TAKE0"),
+                ),
+            )
+        )
+

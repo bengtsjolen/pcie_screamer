@@ -104,6 +104,16 @@ class FT601Sync(Module):
         self.wants_write = wants_write = Signal()
         self.cnt_write = cnt_write = Signal(max=timeout+1)
         self.cnt_read = cnt_read = Signal(max=timeout+1)
+        # While set, a host burst is not cut short to service a write.
+        # The disk DMA sets this so a READ header cannot tear a payload.
+        # HELLO uses the idle path, which keeps the original timeout.
+        self.hold_read = Signal()
+        hold_meta = Signal()
+        hold_usb = Signal()
+        self.sync.usb += [
+            hold_meta.eq(self.hold_read),
+            hold_usb.eq(hold_meta),
+        ]
 
         first_write = Signal()
 
@@ -345,7 +355,7 @@ class FT601Sync(Module):
         )
 
         fsm.act("READ",
-            If(wants_write,
+            If(wants_write & ~hold_usb,
                 NextValue(cnt_read, cnt_read + 1),
             ),
 
@@ -354,7 +364,7 @@ class FT601Sync(Module):
                 oe_n.eq(0),
                 rd_n.eq(1),
                 NextState("IDLE"),
-            ).Elif(cnt_read > timeout,
+            ).Elif((cnt_read > timeout) & ~hold_usb,
                 NextValue(cnt_write, 0),
                 NextValue(first_write, 1),
                 NextState("WRITE"),
