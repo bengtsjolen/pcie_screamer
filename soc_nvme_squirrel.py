@@ -40,6 +40,8 @@ from litepcie.frontend.wishbone import LitePCIeWishboneBridge
 
 from gateware.pcie_host_dma import PCIeHostDMA
 from gateware.disk_image import build_fat12_image, image_to_words
+from gateware.ft601 import FT601Sync
+from gateware.ft601_link import FT601CpuLink
 
 from platforms.pcie_squirrel import Platform
 
@@ -66,21 +68,35 @@ class Builder(LiteXBuilder):
 
 
 class _CRG(Module):
-    def __init__(self, platform, sys_clk_freq):
+    def __init__(self, platform, sys_clk_freq, with_usb=False):
         self.clock_domains.cd_sys = ClockDomain()
         sys_clk_100 = platform.request("clk100")
         self.submodules.pll = pll = S7PLL(speedgrade=-2)
         pll.register_clkin(sys_clk_100, 100e6)
         pll.create_clkout(self.cd_sys, sys_clk_freq)
 
+        # FT601 provides its own 100 MHz clock. Leave it out of reset even when
+        # the PCIe link is down, so the server can attach before the host enumerates.
+        if with_usb:
+            self.clock_domains.cd_usb = ClockDomain()
+            usb_clk = platform.request("usb_fifo_clock")
+            platform.add_period_constraint(usb_clk, 1e9/100e6)
+            self.comb += [
+                self.cd_usb.clk.eq(usb_clk),
+                self.cd_usb.rst.eq(0),
+            ]
 
-def _nvme_regs_init():
+
+def _nvme_regs_init(ready_timeout=32):
     # Pre-load controller-read-only registers so the host sees sane values even
     # before firmware runs.  Firmware also writes these and drives CSTS.
-    #   CAP  @0x00 : MQES=63, CQR=1, TO=32*500ms, DSTRD=0, CSS=NVM, MPSMIN/MAX=0.
+    #   CAP  @0x00 : MQES=63, CQR=1, TO in 500 ms units, DSTRD=0, CSS=NVM.
     #   VS   @0x08 : 1.4.0
+    # Linux waits (TO+1)*500 ms for CSTS.RDY. The ROM image sets RDY at once,
+    # so 16 s is only slack. The FT601 image stays not-ready until the server
+    # sends HELLO, and a long TO is exactly the boot stall we have to avoid.
     init = [0] * (NVME_REGS_SIZE // 4)
-    cap_lo = (63) | (1 << 16) | (32 << 24)   # 0x2001003F
+    cap_lo = (63) | (1 << 16) | ((ready_timeout & 0xff) << 24)
     cap_hi = (1 << 5)                         # CSS bit37 (NVM command set)
     init[0x00 // 4] = cap_lo
     init[0x04 // 4] = cap_hi
@@ -97,7 +113,10 @@ class NVMeIRQ(Module, AutoCSR):
 
 
 class SoCNVMeSquirrel(SoCCore):
-    def __init__(self, platform, disk_image=None, endpoint_address_width=64):
+    def __init__(self, platform, disk_image=None, endpoint_address_width=64,
+                 backend="rom"):
+        if backend not in ("rom", "ft601"):
+            raise ValueError(f"unknown disk backend {backend!r}")
         sys_clk_freq = int(100e6)
 
         SoCCore.__init__(self, platform, sys_clk_freq,
@@ -110,11 +129,11 @@ class SoCNVMeSquirrel(SoCCore):
             uart_rx_fifo_rx_we   = True,
             with_timer           = True,
             with_ctrl            = False,
-            ident                = "NVMe Squirrel SoC",
+            ident                = "NVMe Squirrel FT601" if backend == "ft601" else "NVMe Squirrel SoC",
         )
 
         # CRG --------------------------------------------------------------------------------
-        self.submodules.crg = _CRG(platform, sys_clk_freq)
+        self.submodules.crg = _CRG(platform, sys_clk_freq, with_usb=(backend == "ft601"))
 
         # PCIe PHY (NVMe identity) -----------------------------------------------------------
         self.submodules.pcie_phy = pcie_phy = S7PCIEPHY(
@@ -151,7 +170,12 @@ class SoCNVMeSquirrel(SoCCore):
             "if {{[llength $_pcie_clks] && [llength $_sys_clks]}} {{",
             "    set_clock_groups -asynchronous -group $_pcie_clks -group $_sys_clks",
             "}}",
-        ]))
+        ] + ([
+            "set _usb_clks [get_clocks -quiet -of_objects [get_ports usb_fifo_clock]]",
+            "if {{[llength $_usb_clks] && [llength $_sys_clks]}} {{",
+            "    set_clock_groups -asynchronous -group $_usb_clks -group $_sys_clks",
+            "}}",
+        ] if backend == "ft601" else [])))
 
         # Endpoint (TLP depacketizer/packetizer + crossbar) ----------------------------------
         self.submodules.pcie_endpoint = endpoint = LitePCIeEndpoint(
@@ -163,7 +187,8 @@ class SoCNVMeSquirrel(SoCCore):
 
         # BAR0 target -> NVMe register/doorbell SRAM -----------------------------------------
         self.add_ram("nvme_regs", NVME_REGS_BASE, NVME_REGS_SIZE,
-                     contents=_nvme_regs_init(), mode="rw")
+                     contents=_nvme_regs_init(1 if backend == "ft601" else 32),
+                     mode="rw")
         self.submodules.pcie_bridge = LitePCIeWishboneBridge(
             endpoint, base_address=NVME_REGS_BASE)
         self.bus.add_master(name="pcie_mmio", master=self.pcie_bridge.wishbone)
@@ -182,12 +207,21 @@ class SoCNVMeSquirrel(SoCCore):
         self.submodules.nvme_irq = nvme_irq = NVMeIRQ()
         self.comb += pcie_msi.irqs[0].eq(nvme_irq.pulse)
 
-        # Disk image ROM ---------------------------------------------------------------------
-        if disk_image is None:
-            disk_image = build_fat12_image(DEFAULT_DISK_SIZE)
-        disk_words = image_to_words(disk_image)
-        disk_size  = len(disk_words) * 4
-        self.add_rom("disk_image", DISK_IMAGE_BASE, disk_size, contents=disk_words)
+        # Disk backing store -----------------------------------------------------------------
+        if backend == "ft601":
+            # Small TX FIFO: requests are 4 words. Deep RX FIFO: one 4 KiB
+            # reply plus its header has to land before the CPU drains it.
+            self.submodules.usb_phy = FT601Sync(
+                platform.request("usb_fifo"), dw=32, timeout=256,
+                read_fifo_depth=2048, write_fifo_depth=64)
+            self.submodules.ft601 = FT601CpuLink(self.usb_phy)
+            self.add_constant("DISK_BACKEND_FT601", 1)
+        else:
+            if disk_image is None:
+                disk_image = build_fat12_image(DEFAULT_DISK_SIZE)
+            disk_words = image_to_words(disk_image)
+            disk_size  = len(disk_words) * 4
+            self.add_rom("disk_image", DISK_IMAGE_BASE, disk_size, contents=disk_words)
 
         # Firmware constants -----------------------------------------------------------------
         # NVME_REGS_BASE/_SIZE and DISK_IMAGE_BASE/_SIZE are auto-emitted from the
@@ -206,15 +240,24 @@ def main():
     parser.add_argument("--elaborate",  action="store_true", help="Generate gateware Verilog only (no Vivado)")
     parser.add_argument("--load",       action="store_true", help="Load via JTAG")
     parser.add_argument("--flash",      action="store_true", help="Flash to SPI flash")
+    parser.add_argument("--ft601",      action="store_true",
+                        help="Back the disk with an image served over FT601")
     parser.add_argument("--disk-size",  default=DEFAULT_DISK_SIZE, type=int, help="Disk image size (bytes)")
     args = parser.parse_args()
 
     platform = Platform()
-    disk     = build_fat12_image(args.disk_size)
-    soc      = SoCNVMeSquirrel(platform, disk_image=disk)
-    soc.build_name = "soc_nvme_squirrel"
+    if args.ft601:
+        soc = SoCNVMeSquirrel(platform, backend="ft601")
+        soc.build_name = "soc_nvme_ft601"
+        out_dir = "build/soc_nvme_ft601"
+        csr_csv = "test/soc_nvme_ft601_csr.csv"
+    else:
+        soc = SoCNVMeSquirrel(platform, disk_image=build_fat12_image(args.disk_size))
+        soc.build_name = "soc_nvme_squirrel"
+        out_dir = "build/soc_nvme_squirrel"
+        csr_csv = "test/soc_nvme_csr.csv"
 
-    builder = Builder(soc, output_dir="build/soc_nvme_squirrel", csr_csv="test/soc_nvme_csr.csv")
+    builder = Builder(soc, output_dir=out_dir, csr_csv=csr_csv)
     builder.software_packages = []
     builder.software_libraries = []
 

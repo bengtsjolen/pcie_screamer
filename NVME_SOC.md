@@ -19,7 +19,7 @@ memory). It reuses the same board, PCIe hard IP, and LiteX/LitePCIe stack.
 |---|---|---|
 | 0 | — (enumerate as NVMe) | ✅ done |
 | 1 | FAT12 image in the bitstream (BRAM ROM) | ✅ done |
-| 2 | Host application over FT601 (Python, then C) | ⬜ next |
+| 2 | Host application over FT601 (Python) | ✅ `--ft601` |
 | 3 | SD card / other storage (litesdcard) | ⬜ later |
 
 The CPU-firmware architecture was chosen precisely because it makes Phases 2–3
@@ -155,12 +155,21 @@ Flash / load use the existing board flow (`platform.create_programmer()`), e.g.
   memories, and `nvme_regs`, the estimate is comfortably under the XC7A35T's 50
   tiles, but confirm after a real build and shrink `--disk-size` if needed.
 
-## Extending to Phase 2 (FT601) and Phase 3 (SD)
+## FT601 backend
 
-The only block-serving primitive is `host_write_disk()` /the disk ROM reads in
-`software/soc_nvme/main.c` (`serve_read`). To back the namespace by a host
-application over FT601, replace the disk-ROM reads with a request/response over
-an FT601 bridge (reuse `gateware/ft601.py` + a small framing CSR peripheral);
-the firmware issues a block request and streams the reply into the DMA buffer.
-For SD, swap in `litesdcard` and read blocks from the card. The NVMe/PCIe front
-end, queues, PRP handling, and completion/MSI path stay unchanged.
+`python soc_nvme_squirrel.py --ft601 --build` is the same controller with the
+disk ROM left out. Block data comes from `software/nvme_ft601_server.py`,
+which serves an image file over the FT601 (pipes `0x02` / `0x82`, the same
+ones as `software/ft601.c`). The message layout is a 16-byte header
+(`magic 0x314D564E`, opcode, two arguments) documented at the top of that
+server and in `software/soc_nvme/main.c`.
+
+Until the server has sent HELLO the controller leaves CSTS.RDY clear and
+issues no host DMA. CAP.TO is 1 on this bitstream, so Linux waits about a
+second, then drops the probe without submitting Identify. That is what keeps
+a boot on a machine that is both the NVMe host and the USB host off the 60 s
+admin timeout. Start the server (it uses libftd3xx if present, otherwise
+libusb on interface 1, endpoints 0x02/0x82), then rescan the Squirrel's bridge.
+
+The ROM bitstream (`python soc_nvme_squirrel.py --build`, no `--ft601`) is
+unchanged and remains the in-bitstream test case.

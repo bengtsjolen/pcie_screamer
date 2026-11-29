@@ -67,15 +67,21 @@
 #define SC_INVALID_FIELD      0x0002
 #define SC_DATA_XFER_ERROR    0x0004
 #define SCT_CMD_SPECIFIC      0x0100
+#define SC_INTERNAL           0x0006
 #define SC_LBA_OUT_OF_RANGE  (SCT_CMD_SPECIFIC | 0x80)
 #define SC_RONLY_WRITE       (SCT_CMD_SPECIFIC | 0x82)
 
 /* ------------------------------------------------------------------------- */
-/* Disk image (read-only ROM).                                               */
+/* Disk image. ROM builds map it at DISK_IMAGE_BASE. The FT601 build has no
+ * ROM; block count arrives in a HELLO from the server (0 until then).       */
 /* ------------------------------------------------------------------------- */
 
+#ifndef DISK_BACKEND_FT601
 #define DISK32(off) (*(volatile uint32_t *)((DISK_IMAGE_BASE) + (off)))
 #define TOTAL_BLOCKS ((DISK_IMAGE_SIZE) / (BLOCK_SIZE))
+#endif
+
+static uint32_t idbuf[1024];           /* 4 KiB identify/log/FT601 scratch */
 
 /* ------------------------------------------------------------------------- */
 /* UART console helpers.                                                     */
@@ -221,6 +227,129 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 
 /* Write `nbytes` of disk data (from `disk_off`) to host memory at `addr`.
  * `nbytes` and `addr` are DWORD aligned (NVMe PRP + 512-byte blocks). */
+#ifdef DISK_BACKEND_FT601
+/*
+ * Disk words come from the host process on the FT601, not from a ROM.
+ * Wire format (uint32, little endian, both directions), 4-word header:
+ *   magic 0x314D564E ('NVM1'), opcode, a, b
+ *   opcode 1 HELLO  a = block count, b = block size (host → FPGA)
+ *   opcode 2 READ   a = LBA,         b = block count (FPGA → host)
+ *   opcode 3 DATA   a = LBA,         b = block count, then b*128 words
+ *   opcode 4 ERROR  a = LBA,         b = code
+ * One request is outstanding at a time. With no HELLO yet, callers fail
+ * immediately so boot (server not running) does not wait out the admin timeout.
+ */
+#define FT_MAGIC    0x314D564Eu
+#define FT_OP_HELLO 1u
+#define FT_OP_READ  2u
+#define FT_OP_DATA  3u
+#define FT_OP_ERROR 4u
+#define FT_RX_VALID (1u << 1)
+#define FT_TX_READY (1u << 0)
+
+static uint32_t disk_blocks;
+
+static int ft_send_word(uint32_t w)
+{
+	if (!(ft601_status_read() & FT_TX_READY))
+		return -1;
+	ft601_tx_write(w);
+	return 0;
+}
+
+static int ft_recv_word(uint32_t *w, unsigned spins)
+{
+	while (spins--) {
+		if (ft601_status_read() & FT_RX_VALID) {
+			*w = ft601_rx_read();
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static void ft_drain(void)
+{
+	unsigned n = 0;
+	while ((ft601_status_read() & FT_RX_VALID) && n < 2048) {
+		(void)ft601_rx_read();
+		n++;
+	}
+}
+
+/* Non-blocking. A HELLO is one 16-byte USB packet, so once the first word
+ * is visible the other three are already in the FIFO. */
+static void ft_poll(void)
+{
+	uint32_t w, op, blocks, bsize;
+
+	if (!(ft601_status_read() & FT_RX_VALID))
+		return;
+	if (ft_recv_word(&w, 1))
+		return;
+	if (w != FT_MAGIC) {
+		ft_drain();
+		return;
+	}
+	if (ft_recv_word(&op, 1000) || ft_recv_word(&blocks, 1000) ||
+	    ft_recv_word(&bsize, 1000)) {
+		ft_drain();
+		return;
+	}
+	if (op == FT_OP_HELLO && bsize == BLOCK_SIZE && blocks != 0) {
+		disk_blocks = blocks;
+		uart_puts("ft601: blocks=0x");
+		put_hex(blocks, 8);
+		uart_puts("\r\n");
+	} else {
+		ft_drain();
+	}
+}
+
+static int ft_read_blocks(uint32_t lba, uint32_t nblocks, uint32_t *dst)
+{
+	unsigned nwords = nblocks * (BLOCK_SIZE / 4);
+	unsigned i;
+	uint32_t hdr[4];
+
+	if (ft_send_word(FT_MAGIC) || ft_send_word(FT_OP_READ) ||
+	    ft_send_word(lba) || ft_send_word(nblocks))
+		return -1;
+	for (i = 0; i < 4; i++) {
+		if (ft_recv_word(&hdr[i], 250000)) {
+			ft_drain();
+			return -1;
+		}
+	}
+	if (hdr[0] != FT_MAGIC || hdr[1] != FT_OP_DATA ||
+	    hdr[2] != lba || hdr[3] != nblocks) {
+		ft_drain();
+		return -1;
+	}
+	for (i = 0; i < nwords; i++) {
+		if (ft_recv_word(&dst[i], 250000)) {
+			ft_drain();
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
+{
+	uint32_t lba, nblk;
+
+	if ((disk_off | nbytes) & (BLOCK_SIZE - 1))
+		return -1;
+	if (nbytes == 0 || nbytes > 4096)
+		return -1;
+	lba  = disk_off / BLOCK_SIZE;
+	nblk = nbytes / BLOCK_SIZE;
+	if (ft_read_blocks(lba, nblk, idbuf))
+		return -1;
+	return host_write(addr, idbuf, nbytes / 4);
+}
+#else
 static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
 {
 	unsigned ndw = nbytes / 4;
@@ -237,6 +366,16 @@ static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
 	host_dma_we_write(1);
 	host_dma_start_write(1);
 	return dma_wait();
+}
+#endif
+
+static uint32_t namespace_blocks(void)
+{
+#ifdef DISK_BACKEND_FT601
+	return disk_blocks;
+#else
+	return TOTAL_BLOCKS;
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -256,7 +395,6 @@ static int io_sq_ready, io_cq_ready;
 static int enabled;
 
 static uint32_t sqe[16];               /* current submission entry */
-static uint32_t idbuf[1024];           /* 4 KiB identify/log scratch */
 
 /* ------------------------------------------------------------------------- */
 /* Completion posting.                                                       */
@@ -343,7 +481,13 @@ static void build_identify_controller(void)
 	buf_clear();
 	/* VID / SSVID left 0 (generic). */
 	buf_set_ascii(4,  "SQRL0001", 20);            /* SN  */
-	buf_set_ascii(24, "FPGA NVMe ROM", 40);       /* MN  */
+	buf_set_ascii(24, 
+#ifdef DISK_BACKEND_FT601
+		"FPGA NVMe USB"
+#else
+		"FPGA NVMe ROM"
+#endif
+		, 40);       /* MN  */
 	buf_set_ascii(64, "0.1", 8);                  /* FR  */
 	{
 		const char *nqn = "nqn.2016-06.io.pcie-screamer:nvme-rom";
@@ -366,7 +510,7 @@ static void build_identify_controller(void)
 static void build_identify_namespace(void)
 {
 	volatile uint32_t *d = idbuf;
-	uint64_t nblocks = TOTAL_BLOCKS;
+	uint64_t nblocks = namespace_blocks();
 	buf_clear();
 	d[0] = (uint32_t)nblocks;              /* NSZE lo */
 	d[1] = (uint32_t)(nblocks >> 32);      /* NSZE hi */
@@ -409,11 +553,23 @@ static void process_admin(void)
 	switch (opcode) {
 	case 0x06: { /* Identify */
 		uint8_t cns = cdw10 & 0xff;
-		if (cns == 0x01)       build_identify_controller();
-		else if (cns == 0x00)  build_identify_namespace();
-		else if (cns == 0x02)  build_namespace_list();
-		else                   buf_clear();   /* unknown CNS -> zeros */
-		if (write_page_prp1(prp1))
+		int have_page = 1;
+		/* No image yet (FT601 server not running): fail the namespace
+		 * commands in this call. Do not wait on the USB link, or boot
+		 * sits in the admin timeout. */
+		if (cns != 0x01 && namespace_blocks() == 0) {
+			status = SC_INTERNAL;
+			have_page = 0;
+		} else if (cns == 0x01) {
+			build_identify_controller();
+		} else if (cns == 0x00) {
+			build_identify_namespace();
+		} else if (cns == 0x02) {
+			build_namespace_list();
+		} else {
+			buf_clear();
+		}
+		if (have_page && write_page_prp1(prp1))
 			status = SC_DATA_XFER_ERROR;
 		break;
 	}
@@ -472,7 +628,7 @@ static uint32_t serve_read(uint64_t slba, uint32_t nblocks, uint64_t prp1, uint6
 	uint32_t offset = (uint32_t)(prp1 & (PAGE_SIZE - 1));
 	uint32_t chunk;
 
-	if (slba + nblocks > TOTAL_BLOCKS)
+	if (slba + nblocks > namespace_blocks())
 		return SC_LBA_OUT_OF_RANGE;
 
 	/* First chunk via PRP1 (may start at a page offset). */
@@ -628,16 +784,35 @@ int main(void)
 
 	uart_puts("\r\nNVMe Squirrel controller\r\n");
 	uart_puts("blocks=0x");
-	put_hex(TOTAL_BLOCKS, 8);
+	put_hex(namespace_blocks(), 8);
 	uart_puts(" (512B)\r\n");
 
 	for (;;) {
 		uint32_t cc  = NVME_REG(REG_CC);
 		uint32_t en  = cc & CC_EN;
 
-		if (en && !enabled)
+#ifdef DISK_BACKEND_FT601
+		/* HELLO may arrive while the controller is disabled. Consume it
+		 * before the RDY decision, and never from inside a read, so the
+		 * response stream stays aligned with the one outstanding request. */
+		if (!enabled || !(cc & CC_SHN_MASK))
+			ft_poll();
+#endif
+
+		if (en && !enabled) {
+#ifdef DISK_BACKEND_FT601
+			/* No HELLO yet. Leave CSTS.RDY clear and do not touch the
+			 * admin queue. Linux waits (CAP.TO+1)*500 ms, then gives up
+			 * without submitting Identify, so a boot with no server
+			 * cannot sit in the 60 s admin timeout and cannot leak a
+			 * requester tag. Polling the USB FIFO is what lets a HELLO
+			 * that is already queued enable us inside that window. */
+			if (namespace_blocks() != 0)
+				controller_enable();
+#else
 			controller_enable();
-		else if (!en && enabled)
+#endif
+		} else if (!en && enabled)
 			controller_disable();
 
 		if (cc & CC_SHN_MASK) {
