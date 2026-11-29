@@ -53,6 +53,17 @@ class PCIeHostDMA(Module, AutoCSR):
         self.length    = CSRStorage(bits_for(depth))
         self.we        = CSRStorage(1)
         self.start     = CSRStorage(1)
+        # Abandon the transfer and return to idle. Used when the host clears
+        # CC.EN or requests shutdown: the CPU must not stay blocked in the
+        # status poll, or the driver never sees CSTS.RDY fall.
+        self.cancel    = CSRStorage(1)
+        # Level pulse for LitePCIeTLPController.ctrl_rst. The controller built
+        # into the Squirrel image (litepcie aceef74) only retires a read when
+        # the completion says `end`. An Unsupported Request, or a completion
+        # the hard IP drops, never sets `end`, so the tag stays at the head of
+        # the reorder queue and every later read waits forever. That controller
+        # does a full tag-queue reset on ctrl_rst, which is the recovery.
+        self.ctrl_rst  = Signal()
         self.status    = CSRStatus(fields=[
             CSRField("busy",    size=1, description="Transfer in progress."),
             CSRField("done",    size=1, description="Last transfer completed OK."),
@@ -86,6 +97,7 @@ class PCIeHostDMA(Module, AutoCSR):
         count     = Signal(bits_for(depth))
         index     = Signal(max=depth)
         timeout   = Signal(max=timeout_cycles)
+        abort_cnt = Signal(4)
         rd_reg    = Signal(32)
         dma_store = Signal()  # set by READ-WAIT to latch a completion DWORD into the buffer.
 
@@ -129,11 +141,24 @@ class PCIeHostDMA(Module, AutoCSR):
             port.source.dat.eq(rd.dat_r),
         ]
 
+        cancel = Signal()
+        self.comb += cancel.eq(self.cancel.re & self.cancel.storage)
+
         self.submodules.fsm = fsm = FSM(reset_state="IDLE")
 
+        # Drop a completion that arrives while no read is outstanding. Leaving
+        # it sitting on the port blocks the crossbar, and the next read then
+        # waits forever for a completion that can never be delivered.
         fsm.act("IDLE",
-            If(self.start.re & self.start.storage & ~busy,
+            port.sink.ready.eq(1),
+            # Cancel while idle still resets the TLP tag pool. A transfer that
+            # already returned can have left a tag behind.
+            If(cancel,
+                NextValue(abort_cnt, 0),
+                NextState("ABORT"),
+            ).Elif(self.start.re & self.start.storage & ~busy,
                 NextValue(done, 0),
+                NextValue(timeout, 0),
                 If((self.length.storage == 0) | (self.length.storage > depth),
                     NextValue(error, 1),
                     NextValue(timeout_f, 0),
@@ -158,7 +183,12 @@ class PCIeHostDMA(Module, AutoCSR):
         fsm.act("WRITE",
             port.source.valid.eq(1),
             port.source.we.eq(1),
-            If(port.source.ready,
+            port.sink.ready.eq(1),
+            If(cancel | (timeout == timeout_cycles - 1),
+                NextValue(abort_cnt, 0),
+                NextState("ABORT"),
+            ).Elif(port.source.ready,
+                NextValue(timeout, 0),
                 NextValue(addr,  addr + 4),
                 NextValue(index, index + 1),
                 If(count == 1,
@@ -168,25 +198,42 @@ class PCIeHostDMA(Module, AutoCSR):
                 ).Else(
                     NextValue(count, count - 1),
                 ),
+            ).Else(
+                NextValue(timeout, timeout + 1),
             ),
         )
 
         # READ: issue a single-DWORD MRd, then capture its completion. ---------------------------
+        # The crossbar retires a read only after its completion (or its own
+        # error beat) is accepted here. Timing out of READ-WAIT without
+        # accepting that beat leaks the tag and the next read never completes.
         fsm.act("READ-ISSUE",
             port.source.valid.eq(1),
             port.source.we.eq(0),
-            If(port.source.ready,
+            If(cancel | (timeout == timeout_cycles - 1),
+                NextValue(abort_cnt, 0),
+                NextState("ABORT"),
+            ).Elif(port.source.ready,
                 NextValue(timeout, 0),
                 NextState("READ-WAIT"),
+            ).Else(
+                NextValue(timeout, timeout + 1),
             ),
         )
         fsm.act("READ-WAIT",
             port.sink.ready.eq(1),
-            If(port.sink.valid,
+            # No local give-up here used to mean "wait for the controller".
+            # The controller in the flashed image never synthesizes an error
+            # beat, so a dropped completion waited until the host gave up.
+            If(cancel | (timeout == timeout_cycles - 1),
+                NextValue(abort_cnt, 0),
+                NextState("ABORT"),
+            ).Elif(port.sink.valid,
+                NextValue(timeout, 0),
                 If(port.sink.err,
-                    NextValue(busy, 0),
-                    NextValue(error, 1),
-                    NextState("IDLE"),
+                    # `err` without `end` does not retire the tag. Reset it.
+                    NextValue(abort_cnt, 0),
+                    NextState("ABORT"),
                 ).Else(
                     dma_store.eq(1),  # latch port.sink.dat[:32] into buffer[index]
                     NextValue(addr,  addr + 4),
@@ -200,12 +247,23 @@ class PCIeHostDMA(Module, AutoCSR):
                         NextState("READ-ISSUE"),
                     ),
                 ),
-            ).Elif(timeout == timeout_cycles - 1,
+            ).Else(
+                NextValue(timeout, timeout + 1),
+            ),
+        )
+        # Hold ctrl_rst for a few cycles (tag queues clear), then release it
+        # so the controller can refill the tag pool before the CPU starts
+        # another transfer.
+        fsm.act("ABORT",
+            port.sink.ready.eq(1),
+            self.ctrl_rst.eq(abort_cnt < 4),
+            If(abort_cnt == 15,
                 NextValue(busy, 0),
                 NextValue(error, 1),
                 NextValue(timeout_f, 1),
+                NextValue(abort_cnt, 0),
                 NextState("IDLE"),
             ).Else(
-                NextValue(timeout, timeout + 1),
+                NextValue(abort_cnt, abort_cnt + 1),
             ),
         )

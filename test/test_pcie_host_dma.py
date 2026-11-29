@@ -158,6 +158,71 @@ class TestPCIeHostDMA(unittest.TestCase):
 
         self._run([host(), cpu()])
 
+    def test_read_issue_times_out(self):
+        """A request the host never accepts must not leave the engine busy."""
+        self.ep = _MockEndpoint()
+
+        def host():
+            yield self.dut.port.source.ready.eq(0)
+            for _ in range(4000):
+                yield
+
+        def cpu():
+            dut = self.dut
+            yield dut.addr_lo.storage.eq(0x1000)
+            yield dut.addr_hi.storage.eq(0)
+            yield dut.length.storage.eq(1)
+            yield dut.we.storage.eq(0)
+            yield
+            yield from _csr_strobe(dut.start, 1)
+            for _ in range(4000):
+                if (yield dut.status.fields.error):
+                    break
+                yield
+            self.assertEqual((yield dut.status.fields.busy), 0)
+            self.assertEqual((yield dut.status.fields.error), 1)
+            self.assertEqual((yield dut.status.fields.timeout), 1)
+
+        self._run([host(), cpu()])
+
+    def test_read_wait_times_out_and_resets_tags(self):
+        """A completion that never arrives must reset the TLP tag pool."""
+        self.ep = _MockEndpoint()
+        saw_rst = []
+
+        def host():
+            dut = self.dut
+            accepted = 0
+            for _ in range(4000):
+                if (yield dut.ctrl_rst):
+                    saw_rst.append(1)
+                if (yield dut.port.source.valid) and not accepted:
+                    yield dut.port.source.ready.eq(1)
+                    accepted = 1
+                else:
+                    yield dut.port.source.ready.eq(0)
+                # Never present a completion.
+                yield dut.port.sink.valid.eq(0)
+                yield
+
+        def cpu():
+            dut = self.dut
+            yield dut.addr_lo.storage.eq(0x1000)
+            yield dut.addr_hi.storage.eq(0)
+            yield dut.length.storage.eq(1)
+            yield dut.we.storage.eq(0)
+            yield
+            yield from _csr_strobe(dut.start, 1)
+            for _ in range(4000):
+                if (yield dut.status.fields.error):
+                    break
+                yield
+            self.assertEqual((yield dut.status.fields.busy), 0)
+            self.assertEqual((yield dut.status.fields.error), 1)
+
+        self._run([host(), cpu()])
+        self.assertTrue(saw_rst)
+
 
 if __name__ == "__main__":
     unittest.main()

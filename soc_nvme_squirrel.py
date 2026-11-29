@@ -138,8 +138,20 @@ class SoCNVMeSquirrel(SoCCore):
             "{{pcie_s7/inst/inst/gt_top_i/pipe_wrapper_i/pipe_lane[0]"
             ".gt_wrapper_i/gtp_channel.gtpe2_channel_i}}]"
         )
-        platform.add_false_path_constraints_by_name(
-            "main_s7pciephy_clkout*", "main_crg_clkout")
+        # Keep the PCIe MMCM clocks asynchronous to the sys PLL. The sys clock
+        # net is main_crg_clkout on current LiteX and main_clkout on the 2026-03
+        # tree, so accept whichever exists instead of aborting implementation.
+        # Doubled braces: LiteX runs this string through str.format().
+        platform.toolchain.pre_placement_commands.append("\n".join([
+            "set _pcie_clks [get_clocks -quiet main_s7pciephy_clkout*]",
+            "set _sys_clks [get_clocks -quiet main_crg_clkout]",
+            "if {{[llength $_sys_clks] == 0}} {{",
+            "    set _sys_clks [get_clocks -quiet main_clkout]",
+            "}}",
+            "if {{[llength $_pcie_clks] && [llength $_sys_clks]}} {{",
+            "    set_clock_groups -asynchronous -group $_pcie_clks -group $_sys_clks",
+            "}}",
+        ]))
 
         # Endpoint (TLP depacketizer/packetizer + crossbar) ----------------------------------
         self.submodules.pcie_endpoint = endpoint = LitePCIeEndpoint(
@@ -158,7 +170,11 @@ class SoCNVMeSquirrel(SoCCore):
 
         # Host-memory DMA (CPU-driven) -------------------------------------------------------
         self.submodules.host_dma = host_dma = PCIeHostDMA(endpoint, depth=1024)
-        self.comb += host_dma.requester_id.eq(pcie_phy.id)
+        self.comb += [
+            host_dma.requester_id.eq(pcie_phy.id),
+            # Abandoned reads must clear the controller tag queue. See PCIeHostDMA.
+            endpoint.crossbar.tlp_ctrl_rst.eq(host_dma.ctrl_rst),
+        ]
 
         # MSI --------------------------------------------------------------------------------
         self.submodules.pcie_msi = pcie_msi = LitePCIeMSI()

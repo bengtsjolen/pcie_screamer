@@ -18,6 +18,16 @@
 #include <generated/soc.h>
 #include <generated/mem.h>
 
+/* LiteX before the 2026 CSR rename keeps the leading underscore on
+ * S7PCIEPHY._link_status, so the accessor is pcie_phy_phy_link_status_read.
+ * Newer LiteX strips it to pcie_phy_link_status_read. */
+#ifdef CSR_PCIE_PHY_PHY_LINK_STATUS_ADDR
+#define pcie_phy_link_status_read pcie_phy_phy_link_status_read
+#endif
+#ifdef CSR_PCIE_PHY_PHY_BUS_MASTER_ENABLE_ADDR
+#define pcie_phy_bus_master_enable_read pcie_phy_phy_bus_master_enable_read
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* NVMe controller register block (BAR0 target SRAM).                        */
 /* ------------------------------------------------------------------------- */
@@ -76,9 +86,13 @@ void litex_startup_init(void) {}
 
 static void uart_putc(char c)
 {
-	while (uart_txfull_read())
+	unsigned spins = 10000;
+
+	/* A stuck TX FIFO must not wedge the controller. Drop the byte. */
+	while (uart_txfull_read() && spins--)
 		;
-	uart_rxtx_write((uint8_t)c);
+	if (!uart_txfull_read())
+		uart_rxtx_write((uint8_t)c);
 }
 
 static void uart_puts(const char *s)
@@ -105,19 +119,66 @@ static void put_hex(uint32_t value, int digits)
 #define DMA_DONE    (1u << 1)
 #define DMA_ERROR   (1u << 2)
 
+/* Host asked us to stop: CC.EN cleared, or shutdown notification set. */
+static int ctrl_stopping(void)
+{
+	uint32_t cc = NVME_REG(REG_CC);
+	return !(cc & CC_EN) || (cc & CC_SHN_MASK);
+}
+
+/* After a failed DMA, wait for a late completion to land and then reset the
+ * tag pool again so the next request cannot consume it as its own data. */
+static void dma_quiesce(void)
+{
+	unsigned i;
+
+	for (i = 0; i < 20000; i++)
+		(void)NVME_REG(REG_CSTS);
+	host_dma_cancel_write(1);
+}
+
 static int dma_wait(void)
 {
 	uint32_t s;
-	do {
+	unsigned spins = 0;
+
+	for (;;) {
 		s = host_dma_status_read();
-	} while (!(s & (DMA_DONE | DMA_ERROR)));
-	return (s & DMA_ERROR) ? -1 : 0;
+		if (s & DMA_DONE)
+			return 0;
+		if (s & DMA_ERROR) {
+			dma_quiesce();
+			return -1;
+		}
+		/* Hardware gives up at ~10 ms. This bound is the backstop so a
+		 * status bit that never moves cannot sit out the admin timeout.
+		 * Linux's shutdown wait during probe is ~1 ms (shutdown_timeout
+		 * stays 0 until Identify succeeds), so we also leave as soon
+		 * as CC says stop. */
+		if (ctrl_stopping() || ++spins > 2000000u) {
+			host_dma_cancel_write(1);
+			spins = 0;
+			do {
+				s = host_dma_status_read();
+				if (s & (DMA_DONE | DMA_ERROR))
+					break;
+			} while (++spins < 100000u);
+			if (s & DMA_ERROR)
+				dma_quiesce();
+			return -1;
+		}
+	}
 }
 
 /* Read `ndw` DWORDs from host memory at `addr` into `dst`. */
 static int host_read(uint64_t addr, uint32_t *dst, unsigned ndw)
 {
 	unsigned i;
+
+	/* Master requests issued with Bus Master Enable clear are dropped by
+	 * the hard IP and never completed. Wait until the host sets it. */
+	if (!pcie_phy_bus_master_enable_read())
+		return -1;
 	host_dma_addr_lo_write((uint32_t)addr);
 	host_dma_addr_hi_write((uint32_t)(addr >> 32));
 	host_dma_length_write(ndw);
@@ -144,6 +205,9 @@ static uint64_t host_read_u64(uint64_t addr)
 static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 {
 	unsigned i;
+
+	if (!pcie_phy_bus_master_enable_read())
+		return -1;
 	host_dma_buf_index_write(0);
 	for (i = 0; i < ndw; i++)
 		host_dma_buf_wdata_write(src[i]);   /* index auto-increments */
@@ -161,6 +225,9 @@ static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
 {
 	unsigned ndw = nbytes / 4;
 	unsigned i;
+
+	if (!pcie_phy_bus_master_enable_read())
+		return -1;
 	host_dma_buf_index_write(0);
 	for (i = 0; i < ndw; i++)
 		host_dma_buf_wdata_write(DISK32(disk_off + i * 4));
@@ -195,16 +262,20 @@ static uint32_t idbuf[1024];           /* 4 KiB identify/log scratch */
 /* Completion posting.                                                       */
 /* ------------------------------------------------------------------------- */
 
-static void post_cqe(struct nvme_queue *cq, uint16_t head_dbl_off,
-		     uint16_t sqid, uint16_t sqhd, uint16_t cid,
-		     uint32_t result, uint32_t status)
+static int post_cqe(struct nvme_queue *cq, uint16_t head_dbl_off,
+		    uint16_t sqid, uint16_t sqhd, uint16_t cid,
+		    uint32_t result, uint32_t status)
 {
 	uint32_t cqe[4];
 
-	/* Avoid overrunning completions the host has not yet consumed. */
+	/* Avoid overrunning completions the host has not yet consumed.
+	 * Leave if the host is shutting us down: this wait is otherwise
+	 * unbounded and would keep CSTS.RDY stuck at 1. */
 	for (;;) {
 		uint16_t host_head = (uint16_t)(NVME_REG(head_dbl_off) & 0xffff);
 		uint16_t next = cq->pos + 1;
+		if (ctrl_stopping())
+			return -1;
 		if (next >= cq->size)
 			next = 0;
 		if (next != host_head)
@@ -216,7 +287,10 @@ static void post_cqe(struct nvme_queue *cq, uint16_t head_dbl_off,
 	cqe[2] = (uint32_t)sqhd | ((uint32_t)sqid << 16);
 	cqe[3] = (uint32_t)cid | ((uint32_t)cq->phase << 16) | ((status & 0x7ff) << 17);
 
-	host_write(cq->base + (uint32_t)cq->pos * 16, cqe, 4);
+	/* One retry: the first write may have spent itself resetting a leaked tag. */
+	if (host_write(cq->base + (uint32_t)cq->pos * 16, cqe, 4) &&
+	    host_write(cq->base + (uint32_t)cq->pos * 16, cqe, 4))
+		return -1;
 
 	cq->pos++;
 	if (cq->pos >= cq->size) {
@@ -224,8 +298,16 @@ static void post_cqe(struct nvme_queue *cq, uint16_t head_dbl_off,
 		cq->phase ^= 1;
 	}
 
-	/* Raise an MSI for the host's completion handler. */
+	/* cfg_interrupt is not ordered with the posted MWr of this CQE. The
+	 * driver polls the CQ on MSI; if the phase bit is not visible yet it
+	 * drops the interrupt and waits for the block-layer timeout. */
+	{
+		unsigned i;
+		for (i = 0; i < 2000; i++)
+			(void)NVME_REG(REG_CSTS);
+	}
 	nvme_irq_send_write(1);
+	return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -242,9 +324,13 @@ static void buf_clear(void)
 static void buf_set_ascii(unsigned byte_off, const char *s, unsigned len)
 {
 	volatile uint8_t *p = (volatile uint8_t *)idbuf;
+	unsigned n = 0;
 	unsigned i;
+
+	while (s[n] && n < len)
+		n++;
 	for (i = 0; i < len; i++)
-		p[byte_off + i] = s[i] ? (uint8_t)s[i] : ' ';
+		p[byte_off + i] = (i < n) ? (uint8_t)s[i] : ' ';
 }
 
 static void buf_set_u8(unsigned off, uint8_t v)
@@ -259,6 +345,16 @@ static void build_identify_controller(void)
 	buf_set_ascii(4,  "SQRL0001", 20);            /* SN  */
 	buf_set_ascii(24, "FPGA NVMe ROM", 40);       /* MN  */
 	buf_set_ascii(64, "0.1", 8);                  /* FR  */
+	{
+		const char *nqn = "nqn.2016-06.io.pcie-screamer:nvme-rom";
+		unsigned n = 0;
+		buf_set_ascii(768, nqn, 256);
+		while (nqn[n])
+			n++;
+		/* Space-padding leaves no NUL; Linux then logs
+		 * "missing or invalid SUBNQN". */
+		buf_set_u8(768 + n, 0);
+	}
 	buf_set_u8(77, 3);                            /* MDTS = 2^3 * 4KiB = 32 KiB */
 	/* SQES / CQES: max=min = 64 B SQ, 16 B CQ. */
 	buf_set_u8(512, 0x66);
@@ -290,9 +386,9 @@ static void build_namespace_list(void)
 }
 
 /* Write 4 KiB (1024 DW) of idbuf to a host buffer described by PRP1. */
-static void write_page_prp1(uint64_t prp1)
+static int write_page_prp1(uint64_t prp1)
 {
-	host_write(prp1, idbuf, 1024);
+	return host_write(prp1, idbuf, 1024);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -317,7 +413,8 @@ static void process_admin(void)
 		else if (cns == 0x00)  build_identify_namespace();
 		else if (cns == 0x02)  build_namespace_list();
 		else                   buf_clear();   /* unknown CNS -> zeros */
-		write_page_prp1(prp1);
+		if (write_page_prp1(prp1))
+			status = SC_DATA_XFER_ERROR;
 		break;
 	}
 	case 0x05: /* Create IO Completion Queue */
@@ -344,7 +441,8 @@ static void process_admin(void)
 		break;
 	case 0x02: /* Get Log Page -> zeros */
 		buf_clear();
-		write_page_prp1(prp1);
+		if (write_page_prp1(prp1))
+			status = SC_DATA_XFER_ERROR;
 		break;
 	case 0x18: /* Keep Alive */
 		break;
@@ -359,7 +457,7 @@ static void process_admin(void)
 		break;
 	}
 
-	if (post)
+	if (post && !ctrl_stopping())
 		post_cqe(&acq, REG_CQ0HDBL, 0, asq.pos, cid, result, status);
 }
 
@@ -498,6 +596,15 @@ static void controller_enable(void)
 
 static void controller_disable(void)
 {
+	unsigned i;
+
+	/* Reset the tag pool before clearing RDY. BIOS enumerates this class
+	 * code and can leak a read tag; Linux waits for RDY to fall, then
+	 * programs its own queues. Clearing RDY first would let that Identify
+	 * race the reset. */
+	host_dma_cancel_write(1);
+	for (i = 0; i < 1000; i++)
+		(void)NVME_REG(REG_CSTS);
 	NVME_REG(REG_CSTS) = 0;
 	enabled = 0;
 	io_sq_ready = io_cq_ready = 0;
@@ -536,9 +643,9 @@ int main(void)
 		if (cc & CC_SHN_MASK) {
 			uint32_t csts = NVME_REG(REG_CSTS);
 			NVME_REG(REG_CSTS) = (csts & ~0xcu) | CSTS_SHST_COMPLETE;
-		}
-
-		if (enabled) {
+		} else if (enabled) {
+			/* Skip the queues once shutdown is requested. A DMA
+			 * started here would delay SHST past the driver's wait. */
 			service_admin_sq();
 			if (io_sq_ready && io_cq_ready)
 				service_io_sq();
