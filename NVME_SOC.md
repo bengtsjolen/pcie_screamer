@@ -180,6 +180,82 @@ so both wait modes work on both cores. `standard` and larger variants are
 refused: they have a data cache, and the NVMe registers are RAM the host
 writes behind the CPU's back.
 
+### Resources on the XC7A35T
+
+Placed utilization of the FT601 bitstream that is on the board: `--cpu-variant
+lite --timer-waits`, with the payload swap in `DiskReadDMA`. Vivado 2021.2.
+The part is an XC7A35T-FGG484-2.
+
+| Resource | Used | Available | Use |
+|---|---:|---:|---:|
+| Slice LUTs | 6333 | 20800 | 30.4% |
+| logic | 4874 | 20800 | 23.4% |
+| distributed RAM | 1448 | 9600 | 15.1% |
+| shift-register LUTs | 11 |  |  |
+| Slice registers | 4822 | 41600 | 11.6% |
+| Slices | 2286 | 8150 | 28.0% |
+| Block RAM tiles | 45.5 | 50 | 91% |
+| RAMB36 | 42 | 50 | 84% |
+| RAMB18 | 7 | 100 | 7% |
+| DSP slices | 0 | 90 | 0 |
+| Bonded I/O | 48 | 250 | 19.2% |
+| Output DDR registers | 35 | 250 | 14% |
+| Global clock buffers | 9 | 32 | 28% |
+| MMCM | 1 | 5 |  |
+| PLL | 1 | 5 |  |
+| GTP channel | 1 | 4 |  |
+| PCIe hard block | 1 | 1 |  |
+
+Every register is a flip-flop. The bonded I/O, the output DDR registers, the
+GTP channel and the PCIe block are the placed pins and the hard IP, not
+fabric that grew with the design. Block RAM is what the chip is short of.
+The same build with the `minimal` CPU, from before the payload swap, used
+5811 LUTs, 4561 registers and 44.5 block RAM tiles.
+
+### Link rates
+
+MB/s here is 1,000,000 bytes/s, the unit PCIe and FTDI use. A lane is
+full-duplex; the figures are one direction. Multiply a PCIe column by the
+link width.
+
+PCIe, per lane. Theoretical is the rate after line coding, with no packet
+overhead. The sustained column is what a long sequential copy usually
+reaches with a large max payload: about 80% of theoretical on Gen1 and
+Gen2, about 90% from Gen3 on. It is not a figure from the specification.
+
+| Generation | Signaling | Theoretical | Sustained |
+|---|---|---:|---:|
+| Gen1 | 2.5 GT/s, 8b/10b | 250 MB/s | ~200 MB/s |
+| Gen2 | 5 GT/s, 8b/10b | 500 MB/s | ~400 MB/s |
+| Gen3 | 8 GT/s, 128b/130b | 985 MB/s | ~890 MB/s |
+| Gen4 | 16 GT/s, 128b/130b | 1969 MB/s | ~1770 MB/s |
+| Gen5 | 32 GT/s, 128b/130b | 3938 MB/s | ~3540 MB/s |
+| Gen6 | 64 GT/s, PAM4, 242/256 FLIT | 7563 MB/s | |
+
+This board links at **Gen2 x1**, 5 GT/s, so the theoretical ceiling is
+500 MB/s in each direction. The host reports a max payload of 256 bytes.
+`DiskReadDMA` writes 128-byte TLPs with a 4-dword header. On Gen2 the
+framing around that TLP is 8 bytes, so 128 payload bytes take 152 bytes on
+the link: 421 MB/s if the packets ran back to back, before skip ordered
+sets and acknowledgement packets. The disk reads measured here are about
+152 MB/s. That is the FT601 path, not the PCIe link.
+
+FT601, in the 245 synchronous mode this board uses. The chip drives a
+100 MHz clock and a 32-bit bus, which is the bursting rate in the FTDI
+datasheet.
+
+| Limit | Rate |
+|---|---:|
+| USB 3.0 line rate, 5 Gb/s after 8b/10b | 500 MB/s |
+| FT601 FIFO burst, 32 bit at 100 MHz | 400 MB/s |
+| FTDI's own 4 KB example, 150 idle cycles between bursts | 348 MB/s |
+| A saturated one-way transfer, measured outside this project | ~350–370 MB/s |
+| This disk, warm `dd` direct | ~152 MB/s |
+
+The gap under 348 MB/s is the protocol. A round sends headers, then turns
+the bus around for the payload, and the PHY stays in its write state for
+up to 100 µs after the last header word before it can read.
+
 ## Hardware bring-up
 
 The procedure that has been used on the test machine is in
@@ -222,9 +298,9 @@ bitstream.
 - The generated Verilog shows one benign combinational-cycle warning inside the
   stock Xilinx S7 PCIe PHY rx datapath (broken by the hard-IP blackbox), common
   to all LitePCIe S7 designs.
-- **BRAM budget:** the FT601 build uses 44.5 of the XC7A35T's 50 tiles with
-  the `minimal` CPU and 45.5 with `lite`. That leaves little room for a larger
-  ROM or more FIFO.
+- **BRAM budget:** see the table under Resources on the XC7A35T. The FT601
+  build uses 44.5 of the 50 tiles with the `minimal` CPU and 45.5 with
+  `lite`. That leaves little room for a larger ROM or more FIFO.
 
 ## FT601 backend
 
