@@ -41,7 +41,7 @@ class FT601Sync(Module):
         self.data_oe = data_oe = Signal()
         self.specials += Tristate(pads.data, tdata_w, data_oe, data_r)
 
-        data_w = Signal(dw)
+        self.data_w = data_w = Signal(dw)
         _data_w = Signal(dw)
         self.sync.usb += [
             _data_w.eq(data_w)
@@ -116,6 +116,18 @@ class FT601Sync(Module):
         ]
 
         first_write = Signal()
+        # A word was put on the pins in the previous cycle. The pins are
+        # registered, so that word is still on its way when TXE# is seen
+        # high, and the chip refuses it: it has to be sent again.
+        #
+        # The resend used to be armed by "the FIFO holds another word", which
+        # is a different question. The last word of a burst, with nothing
+        # behind it, was dropped. And a word arriving in the very cycle TXE#
+        # rose, after a cycle in which nothing was sent, armed a second copy
+        # of a word the chip had already taken. The NVMe disk path sends
+        # short header bursts, so both happened there: an END that lost its
+        # last word made the host skip the next READ.
+        sent = Signal()
 
         # Drain-wait counter: when write_fifo empties during WRITE, wait
         # before going IDLE.  This gives the serializer pipeline AND the PCIe
@@ -263,15 +275,18 @@ class FT601Sync(Module):
 
         fsm.act("WRITE",
             NextValue(first_write, 0),
+            # Every branch that drives wr_n low sets this again.
+            NextValue(sent, 0),
 
             rd_n.eq(1),
             If(pads.txe_n,
-                # Host can't accept more: stash the pending word and bounce
-                # back to IDLE.  IDLE will decide TX vs RX on re-entry.
+                # Host can't accept more: the word sent last cycle did not
+                # get in. Keep it for a resend and bounce back to IDLE.
+                # IDLE will decide TX vs RX on re-entry.
                 oe_n.eq(1),
                 wr_n.eq(1),
                 write_fifo.source.ready.eq(0),
-                If(write_fifo.source.valid & ~first_write,
+                If(sent,
                     NextValue(temptosend, 1)
                 ),
                 NextState("IDLE")
@@ -279,6 +294,7 @@ class FT601Sync(Module):
                 oe_n.eq(1),
                 data_w.eq(tempsendval),
                 wr_n.eq(0),
+                NextValue(sent, 1),
                 NextValue(temptosend, 0)
             ).Elif(write_fifo.source.valid,
                 # Active write beat — push a FIFO word to FT601 and reset
@@ -295,6 +311,7 @@ class FT601Sync(Module):
                 NextValue(sync_idle, 0),
                 NextValue(sync_remaining, 0),
                 wr_n.eq(0),
+                NextValue(sent, 1),
             ).Elif(sync_remaining != 0,
                 # Sync-word filler beat — emit 0x66665555 (five times in a
                 # row when armed).  Does NOT reset drain_wait, so the FSM
@@ -307,6 +324,7 @@ class FT601Sync(Module):
                 NextValue(sync_remaining, sync_remaining - 1),
                 NextValue(sync_idle, 0),
                 wr_n.eq(0),
+                NextValue(sent, 1),
             ).Else(
                 # write_fifo is empty (source.valid==0 ⇒ FIFO read-side level==0)
                 # AND no sync words pending.  Two things happen here:
