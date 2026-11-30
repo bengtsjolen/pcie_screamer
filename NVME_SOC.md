@@ -1,14 +1,20 @@
 # NVMe read-only disk endpoint SoC (Squirrel)
 
 Date: 2026-11-30
-Status: **Phases 0–2 run on hardware.** Linux enumerates the Squirrel as an
-NVMe drive from the in-bitstream image, and from a host image over FT601 at
-about 150 MB/s. Measurements are under [Results](#results-2026-11-30).
+Status: **Phases 0–2 run on hardware.** The image under test is the FT601
+build: Linux enumerates the Squirrel as an NVMe drive backed by a plain disk
+image on the USB host, at about 150 MB/s. Measurements are under
+[Results](#results-2026-11-30). The ROM build, a small FAT12 image in the
+bitstream, is still built by the default command and was brought up earlier.
 
 `soc_nvme_squirrel.py` turns the LambdaConcept PCIe Screamer **Squirrel**
-(XC7A35T) into a PCIe **NVMe controller** that the host enumerates as a real
-NVMe drive (`/dev/nvme0n1`). A VexRiscv CPU runs the NVMe protocol in firmware
-and serves read commands from a small FAT12 disk image baked into the bitstream.
+(XC7A35T) into a PCIe **NVMe controller**. A VexRiscv CPU runs the NVMe
+protocol in firmware. With `--ft601` the sectors come from
+`software/nvme_ft601_server.py`, which maps a disk image file (or reads it
+into memory with `--load`). Without `--ft601` the sectors come from a FAT12
+image baked into the bitstream, 64 KiB by default. The `nvmeN` index is not
+stable; find the drive by PCI address and by the model, `FPGA NVMe USB` or
+`FPGA NVMe ROM`.
 
 This is the device/endpoint side of NVMe (the opposite role from the existing
 pcileech/`tlp_dma` builds, which make the FPGA a DMA *master* reading host
@@ -34,12 +40,19 @@ host NVMe driver ── PCIe Gen2 x1 ──▶ S7PCIEPHY  (class 0x010802, MSI)
                                  LitePCIeEndpoint + crossbar
                         ┌─────────────────┴──────────────────┐
               BAR0 target (WishboneBridge)          host-memory DMA (PCIeHostDMA)
-              = NVMe registers + doorbells           = fetch SQE/PRP, write data+CQE
+              = NVMe registers + doorbells           = fetch SQE/PRP, write CQEs
                 (shared SRAM, host + CPU)                        │
                         │                                       │
                         └───────────────── VexRiscv ────────────┘
-                                   │                 │
-                        disk image ROM (BRAM)   UART debug console
+                                   │
+              FT601 build: DiskReadDMA posts sector data (128-byte writes)
+                           ▲
+                           │  file bytes, payload words swapped back
+                        FT601 link
+                           ▲
+                        server: a plain disk image, mapped (or --load)
+
+              ROM build:   64 KiB FAT12 image in BRAM, read by the CPU
 ```
 
 - **BAR0 target.** `LitePCIeWishboneBridge` maps host MMIO (BAR0) into a plain
@@ -49,24 +62,28 @@ host NVMe driver ── PCIe Gen2 x1 ──▶ S7PCIEPHY  (class 0x010802, MSI)
   CSTS back for the host to read. CAP/VS are pre-initialised in the bitstream.
 - **Host-memory DMA.** `gateware/pcie_host_dma.py` (`PCIeHostDMA`) is a
   CPU-driven engine on a LitePCIe crossbar master port. It reads submission-queue
-  entries and PRP lists from host memory and writes read data and completion-queue
-  entries back. One DWORD per TLP, plus a burst read (one MRd for up to 32
-  dwords) for queue entries and PRP lists. Firmware reads every admin entry
-  both ways, uses bursts on the IO path only after four in a row agreed, and
-  not again after a fault. 64-bit host addressing is
-  automatic (the packetizer picks MRd32/MRd64/MWr32/MWr64 from `adr[32:]`).
+  entries and PRP lists from host memory and writes completion-queue entries
+  back. On the ROM build it also writes the sector data, one DWORD per TLP.
+  On the FT601 build `DiskReadDMA` writes the sector data and this engine does
+  not. A burst read (one MRd for up to 32 dwords) fetches queue entries and
+  PRP lists. Firmware reads every admin entry both ways, uses bursts on the IO
+  path only after four in a row agreed, and not again after a fault. 64-bit
+  host addressing is automatic (the packetizer picks MRd32/MRd64/MWr32/MWr64
+  from `adr[32:]`).
 - **MSI.** `LitePCIeMSI` raises one MSI (vector 0) per completion. In the ROM
   build firmware pulses the trigger (`nvme_irq`); in the FT601 build a gateware
   timer raises it a set number of cycles after the completion entry is written.
-- **Disk image.** `gateware/disk_image.py` builds a dependency-free FAT12 volume
-  (default 64 KiB) baked into a read-only BRAM region the CPU reads to serve
-  blocks.
+- **Disk image, ROM build only.** `gateware/disk_image.py` builds a
+  dependency-free FAT12 volume (default 64 KiB) baked into a read-only BRAM
+  region the CPU reads to serve blocks. The FT601 build has no disk ROM. The
+  namespace size is whatever the server reports in HELLO, and the bytes are
+  the file's own.
 
 ## Files
 
 | File | Role |
 |---|---|
-| `soc_nvme_squirrel.py` | SoC top level (CRG, VexRiscv, PHY, endpoint, BAR0 bridge, DMA, MSI, disk ROM) |
+| `soc_nvme_squirrel.py` | SoC top level. `--ft601` selects the USB disk; otherwise the FAT12 ROM |
 | `gateware/pcie_host_dma.py` | `PCIeHostDMA`: CPU-driven host-memory read/write DMA |
 | `gateware/disk_image.py` | FAT12 image builder + readback verifier + ROM-init helper |
 | `software/soc_nvme/main.c` | NVMe controller firmware (no libc) |
@@ -79,7 +96,8 @@ FT601 build only:
 
 | File | Role |
 |---|---|
-| `gateware/disk_read_dma.py` | `DiskReadDMA`: sends READ headers, posts the replies to host memory |
+| `gateware/disk_read_dma.py` | `DiskReadDMA`: sends READ headers, swaps payload words back, posts them to host memory |
+| `gateware/ft601_link.py` | `FT601CpuLink`: byte-swaps every FT601 word. Headers are restored; payload is swapped again by `DiskReadDMA` |
 | `gateware/ft601.py` | `FT601Sync` PHY (shared with the pcileech designs) |
 | `software/nvme_ft601_server.py` | Host side: maps a plain disk image and serves it over the FT601 |
 | `software/nvme_fpga_stat.py` | Read-path profile, fault record and tuning knobs, through the nvme driver |
@@ -95,8 +113,8 @@ FT601 build only:
 | ROM (firmware) | `0x00000000` | 32 KiB | 7.2–7.4 KiB used in the FT601 build |
 | SRAM (data/stack) | `0x10000000` | 16 KiB | includes 4 KiB identify scratch |
 | `nvme_regs` (BAR0) | `0x20000000` | 8 KiB | host MMIO target + doorbells |
-| `disk_image` | `0x30000000` | 64 KiB | FAT12 volume, read-only |
-| CSR | `0xf0000000` | 64 KiB | host_dma, pcie_msi, nvme_irq, pcie_phy, uart, timer |
+| `disk_image` | `0x30000000` | 64 KiB | ROM build only. FAT12 volume, read-only. Absent from the FT601 build |
+| CSR | `0xf0000000` | 64 KiB | host_dma, pcie_msi, nvme_irq, pcie_phy, uart, timer. FT601 build also has disk_dma and the FT601 link |
 
 ### NVMe register offsets (within `nvme_regs`)
 
@@ -104,8 +122,13 @@ FT601 build only:
 `ACQ` 0x30; doorbells (DSTRD=0): `SQ0TDBL` 0x1000, `CQ0HDBL` 0x1004,
 `SQ1TDBL` 0x1008, `CQ1HDBL` 0x100C.
 
-`CAP` advertises MQES=63, CQR=1, TO=16 s, NVM command set, 4 KiB pages;
-`VS` = 1.4.0. Identify advertises 1 namespace, 512-byte LBAs, MDTS = 32 KiB.
+`CAP` advertises MQES=63, CQR=1, the NVM command set and 4 KiB pages.
+`VS` = 1.4.0. `CAP.TO` is 1 on the FT601 bitstream, so Linux waits about a
+second for the controller to become ready, and 32 on the ROM bitstream
+(16 s). Identify advertises one namespace, 512-byte LBAs and MDTS = 32 KiB.
+The model string is `FPGA NVMe USB` or `FPGA NVMe ROM`. On the FT601 build
+the namespace is the image file, rounded up to whole blocks. On the ROM
+build it is the baked image.
 
 ## Build
 
@@ -114,23 +137,33 @@ bitstream:
 
 ```sh
 source env.sh                     # or activate the venv
-venv/bin/python soc_nvme_squirrel.py --build
+venv/bin/python soc_nvme_squirrel.py --ft601 --build
 ```
 
-Outputs land in `build/soc_nvme_squirrel/` (`gateware/soc_nvme_squirrel.bit`
-and `.bin`, `software/bios/bios.bin`).
+That is the build the measurements below were taken from. Outputs land in
+`build/soc_nvme_ft601/` (`gateware/soc_nvme_ft601.bin`,
+`software/bios/bios.bin`). The FAT12 ROM build is the same command without
+`--ft601`, and its outputs land in `build/soc_nvme_squirrel/`. `--disk-size`
+sets that image size; it does nothing for `--ft601`.
 
-Without Vivado you can still validate the design end-to-end (gateware Verilog +
-firmware compile + CSR/memory map), which is what CI does here:
+Without Vivado the design can still be checked (gateware Verilog, firmware
+compile, CSR map):
 
 ```sh
 venv/bin/python soc_nvme_squirrel.py --elaborate
+venv/bin/python soc_nvme_squirrel.py --ft601 --elaborate
 venv/bin/python test/test_pcie_host_dma.py
 venv/bin/python test/test_disk_image.py
+venv/bin/python test/test_nvme_ft601_proto.py
 ```
 
-Flash / load use the existing board flow (`platform.create_programmer()`), e.g.
-`--load` (JTAG) or `--flash` (SPI).
+`test/test_disk_read_dma.py` and `test/test_ft601_phy.py` simulate the disk
+engine and the PHY. Both take a few minutes.
+
+The SoC `--load` flag loads the bitstream over JTAG, and `--flash` writes
+the SPI flash. Neither is the server's `--load`, which reads the disk
+image into RAM. On the test machine the flash step is `./program.sh`, and
+it is not followed by a rescan in the same boot. See the bring-up below.
 
 ### CPU and wait options
 
@@ -147,24 +180,19 @@ so both wait modes work on both cores. `standard` and larger variants are
 refused: they have a data cache, and the NVMe registers are RAM the host
 writes behind the CPU's back.
 
-## Hardware bring-up and test plan
+## Hardware bring-up
 
-1. Flash the bitstream, then rescan PCIe (or reboot the host).
-2. Debug console on the FT4232H channel-B UART:
-   ```sh
-   picocom -b 115200 /dev/ttyUSB1
-   ```
-   Expect `NVMe Squirrel controller`, `blocks=0x00000080`, and periodic
-   `cc=/csts=/link=` heartbeats.
-3. On the host:
-   ```sh
-   lspci -nn | grep -i nvme          # class 0108, our device id
-   sudo nvme list                    # /dev/nvme0n1, 64 KiB
-   sudo dd if=/dev/nvme0n1 bs=512 count=128 | sha256sum
-   sudo mount -o ro /dev/nvme0n1 /mnt && cat /mnt/README.TXT
-   ```
-   The `dd` hash must match the baked image; `gateware/disk_image.py`
-   reproduces it (`build_fat12_image(64*1024)`).
+The procedure that has been used on the test machine is in
+[Bring-up on a host that is also the USB host](#bring-up-on-a-host-that-is-also-the-usb-host).
+That host oopses if the FPGA is enumerated twice in one boot, so the steps
+there apply to whatever bitstream is flashed, ROM or FT601. The UART on the
+Squirrel has not been a reliable way to watch the firmware.
+
+The ROM bitstream is the earlier test case. Its namespace is 64 KiB, its
+model is `FPGA NVMe ROM`, and `dd` of the first 128 sectors must match
+`build_fat12_image(64*1024)` from `gateware/disk_image.py`. The volume
+contains `README.TXT`. The measurements in this file are not of that
+bitstream.
 
 ## Known limitations / bring-up caveats
 
@@ -186,8 +214,8 @@ writes behind the CPU's back.
   record and counters in log page 0xC0 are the tool to use.
 - **64-bit host addressing** is implemented (endpoint `address_width=64`) but
   only simulation-verified; most test hosts will use sub-4 GiB buffers anyway.
-- **PRP:** supports PRP1 + direct PRP2 + a single PRP-list page (≤ MDTS = 32 KiB,
-  ≤ 512 pages); no PRP-list chaining. SGL is not supported (PRP only).
+- **PRP:** PRP1, a direct PRP2, or one PRP-list page. No PRP-list chaining.
+  MDTS is 32 KiB, so a command never fills that page. SGL is not supported.
 - **Interrupts:** single MSI vector (vector 0) shared by admin + IO queues; no
   MSI-X.
 - **Read-only:** writes are rejected; one namespace; one IO queue pair.
@@ -222,8 +250,10 @@ Until the server has sent HELLO the controller leaves CSTS.RDY clear and
 issues no host DMA. CAP.TO is 1 on this bitstream, so Linux waits about a
 second, then drops the probe without submitting Identify. That is what keeps
 a boot on a machine that is both the NVMe host and the USB host off the 60 s
-admin timeout. Start the server (it uses libftd3xx if present, otherwise
-libusb on interface 1, endpoints 0x02/0x82), then rescan the Squirrel's bridge.
+admin timeout. The server uses libftd3xx if present, otherwise libusb on
+interface 1, endpoints 0x02/0x82. Starting it and enumerating the FPGA is
+the procedure in the next section, not a second rescan of a device that
+has already been enumerated in this boot.
 
 The ROM bitstream (`python soc_nvme_squirrel.py --build`, no `--ft601`) is
 unchanged and remains the in-bitstream test case.
