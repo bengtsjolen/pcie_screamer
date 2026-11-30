@@ -7,8 +7,8 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "software"))
 
 from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
-                               OP_HELLO, OP_READ, _on_wire, open_image, pack_data,
-                               pack_hello, pack_replies, parse_header,
+                               OP_HELLO, OP_READ, _on_wire, load_image, open_image,
+                               pack_data, pack_hello, pack_replies, parse_header,
                                swap_words, take_burst, wire_to_words)
 
 
@@ -155,6 +155,31 @@ class TestFt601Protocol(unittest.TestCase):
         try:
             with self.assertRaises(SystemExit):
                 open_image(path)
+            with self.assertRaises(SystemExit):
+                load_image(path)
+        finally:
+            os.unlink(path)
+
+    def test_a_loaded_image_matches_the_mapped_one(self):
+        import tempfile
+        raw = bytes(range(256)) * 2 + bytes([0x11, 0x22, 0x33, 0x44, 0x55])
+        fd, path = tempfile.mkstemp()
+        try:
+            os.write(fd, raw)
+            os.close(fd)
+            loaded = load_image(path)
+            mapped = open_image(path)
+            try:
+                self.assertEqual(len(loaded), len(mapped))
+                self.assertTrue(loaded.endswith(bytes(BLOCK - 5)))
+                out_l = bytearray(BLOCK * 8)
+                out_m = bytearray(BLOCK * 8)
+                reads = [(0, 1), (1, 1)]
+                n1 = pack_replies(out_l, 0, loaded, reads)
+                n2 = pack_replies(out_m, 0, mapped, reads)
+                self.assertEqual(bytes(out_l[:n1]), bytes(out_m[:n2]))
+            finally:
+                mapped.close()
         finally:
             os.unlink(path)
 

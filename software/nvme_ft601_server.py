@@ -34,15 +34,17 @@ sits out the admin timeout.
 libftd3xx is used when it loads. Otherwise the server talks to the FT601
 directly with libusb: interface 1, bulk OUT 0x02 and bulk IN 0x82.
 
-The image file is a plain disk image and it is mapped, not loaded, so it
-can be larger than the machine's RAM. DATA payload bytes are copied from
-the file as they are. The FPGA byte-swaps each payload word; this process
-does not. Headers are still byte-swapped per word on the way out, and the
-FPGA link swaps those back, so a header uint32 here is the same uint32 in
-firmware.
+The image file is a plain disk image. It is mapped, not loaded, so it can
+be larger than the machine's RAM. ``--load`` reads it into memory instead,
+for a file small enough to stay resident so a test does not take page
+faults. DATA payload bytes are copied from the file as they are. The FPGA
+byte-swaps each payload word; this process does not. Headers are still
+byte-swapped per word on the way out, and the FPGA link swaps those back,
+so a header uint32 here is the same uint32 in firmware.
 
 Usage:
     software/nvme_ft601_server.py disk.img
+    software/nvme_ft601_server.py --load disk.img
 """
 
 import argparse
@@ -147,6 +149,21 @@ class DiskImage:
 
 def open_image(path):
     return DiskImage(path)
+
+
+def load_image(path):
+    """Read the whole image into memory, in the file's own byte order.
+
+    Padded up to a whole block. This is for a file small enough to stay
+    resident, so a test does not take page faults. The default is to map.
+    """
+    with open(path, "rb") as f:
+        data = f.read()
+    if not data:
+        raise SystemExit(f"{path} is empty")
+    if len(data) % BLOCK:
+        data += bytes(BLOCK - (len(data) % BLOCK))
+    return data
 
 
 def _put_payload(out, n, image, start, nbytes):
@@ -491,10 +508,11 @@ def serve(dev, image):
     hello = swap_words(pack_hello(nblocks))
     while not dev.write(hello):
         time.sleep(0.2)
+    where = "mapped" if isinstance(image, DiskImage) else "resident"
     note = ""
     if isinstance(image, DiskImage) and image.file_size != len(image):
         note = f", file is {image.file_size} bytes"
-    print(f"serving {nblocks} blocks ({len(image)} bytes{note})", flush=True)
+    print(f"serving {nblocks} blocks ({len(image)} bytes, {where}{note})", flush=True)
     out = bytearray(OUT_BYTES)
     words = []
     last_data = last_hello = time.monotonic()
@@ -574,11 +592,13 @@ def serve(dev, image):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("image", help="Plain disk image file. Mapped, not loaded.")
+    parser.add_argument("image", help="Plain disk image file")
+    parser.add_argument("--load", action="store_true",
+                        help="Read the image into memory instead of mapping it")
     parser.add_argument("--lib", default="libftd3xx.so",
                         help="libftd3xx shared library (default: libftd3xx.so on the loader path)")
     args = parser.parse_args()
-    image = open_image(args.image)
+    image = load_image(args.image) if args.load else open_image(args.image)
     dev = None
     try:
         try:
@@ -594,7 +614,8 @@ def main():
     finally:
         if dev is not None:
             dev.close()
-        image.close()
+        if isinstance(image, DiskImage):
+            image.close()
 
 
 if __name__ == "__main__":

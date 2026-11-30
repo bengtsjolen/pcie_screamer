@@ -204,8 +204,11 @@ writes behind the CPU's back.
 disk ROM left out. Block data comes from `software/nvme_ft601_server.py`,
 which maps a plain disk image and serves it over the FT601 (pipes `0x02` /
 `0x82`, the same ones as `software/ft601.c`). The file is not loaded and
-not rewritten, so it can be larger than the machine's RAM. A short last
-block is zero-padded in the reply only. The message layout is a 16-byte
+not rewritten, so it can be larger than the machine's RAM. `--load` reads
+it into memory instead, for a file small enough to stay resident so a test
+does not take page faults and miss the 100 ms reply deadline. The `serving`
+line says `mapped` or `resident`. A short last block is zero-padded in the
+reply only. The message layout is a 16-byte
 header (`magic 0x314D564E`, opcode, two arguments) documented at the top of
 that server and in `software/soc_nvme/main.c`.
 
@@ -349,6 +352,10 @@ in that pass arrived with more READs than its END claimed. A following
 256 MiB read, pages resident, added no faults and no odd bursts. An image
 larger than RAM will hit the same deadline whenever a reply takes longer
 than 100 ms.
+
+`--load` keeps a smaller image resident from the start. On this 1152 MiB
+file the server used 1.2 GB before the first read, and the 64 MiB hash
+matched.
 
 ### The lost header word
 
