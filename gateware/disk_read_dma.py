@@ -33,10 +33,10 @@ FT_OP_DATA = 3
 FT_OP_END = 5
 # Filler inserted on the IN pins, after the link's byte swap.
 FT_PAD = 0x55556666
-# One 32 KiB command is sixteen 2 KiB chunks, or a few more when the first
-# page is short. The queue holds a whole command so the headers can leave
+# One 32 KiB command is eight 4 KiB chunks, or nine when the first page is
+# short. The queue holds eight commands so all of their headers can leave
 # before any payload comes back.
-SLOTS = 32
+SLOTS = 64
 MAX_BLOCKS = 8
 WORDS_PER_BLOCK = 128
 MAX_TLP_DWORDS = 32
@@ -72,10 +72,10 @@ class DiskReadDMA(Module, AutoCSR):
             CSRField("busy",  size=1, description="A queued chunk has not finished."),
             CSRField("done",  size=1, description="Idle after a transfer that did not fail."),
             CSRField("error", size=1, description="The last attempt failed."),
-            CSRField("slots", size=6, description="How many chunks can still be pushed."),
-            # Bit 9. Push and flush are ignored while a header burst is on the
-            # wire. Firmware prefetches the next command once this is set,
-            # which is as soon as END has left and before the payload returns.
+            CSRField("slots", size=bits_for(SLOTS), description="How many chunks can still be pushed."),
+            # Push and flush are ignored while a header burst is on the wire.
+            # Firmware pushes the next command once this is set, which is as
+            # soon as END has left and before the payload returns.
             CSRField("accept", size=1, description="A push or flush will be accepted."),
         ])
         self.requester_id = Signal(16)
@@ -90,9 +90,6 @@ class DiskReadDMA(Module, AutoCSR):
 
         # # #
 
-        lba_q  = Array(Signal(32) for _ in range(SLOTS))
-        nblk_q = Array(Signal(4)  for _ in range(SLOTS))
-        addr_q = Array(Signal(64) for _ in range(SLOTS))
         wptr   = Signal(max=SLOTS)
         iptr   = Signal(max=SLOTS)
         rxptr  = Signal(max=SLOTS)
@@ -167,12 +164,29 @@ class DiskReadDMA(Module, AutoCSR):
                 If(push_fire, done.eq(0)),
             ),
         ]
-        for i in range(SLOTS):
-            self.sync += If(push_fire & (wptr == i),
-                lba_q[i].eq(self.lba.storage),
-                nblk_q[i].eq(self.nblocks.storage),
-                addr_q[i].eq(Cat(self.addr_lo.storage, self.addr_hi.storage)),
-            )
+
+        # The descriptors live in distributed RAM: written at `wptr` on a
+        # push, read combinationally wherever one of the pointers looks.
+        def queue(value, pointers):
+            mem = Memory(len(value), SLOTS)
+            wr  = mem.get_port(write_capable=True)
+            self.specials += mem, wr
+            self.comb += [
+                wr.adr.eq(wptr),
+                wr.dat_w.eq(value),
+                wr.we.eq(push_fire),
+            ]
+            reads = []
+            for pointer in pointers:
+                rd = mem.get_port(async_read=True)
+                self.specials += rd
+                self.comb += rd.adr.eq(pointer)
+                reads.append(rd.dat_r)
+            return reads
+
+        tx_lba, rx_lba = queue(self.lba.storage, [iptr, rxptr])
+        tx_nblk, rx_nblk, wr_nblk = queue(self.nblocks.storage[:4], [iptr, rxptr, rptr])
+        wr_addr, = queue(Cat(self.addr_lo.storage, self.addr_hi.storage), [rptr])
 
         # Payload words waiting to become PCIe beats. One 4 KiB chunk fits.
         self.submodules.fifo = fifo = ResetInserter()(
@@ -181,12 +195,6 @@ class DiskReadDMA(Module, AutoCSR):
 
         # Transmit -------------------------------------------------------------------------------
         tx_word = Signal(2)
-        tx_lba  = Signal(32)
-        tx_nblk = Signal(4)
-        self.comb += [
-            tx_lba.eq(lba_q[iptr]),
-            tx_nblk.eq(nblk_q[iptr]),
-        ]
         self.submodules.tx = tx = FSM(reset_state="IDLE")
         tx.act("IDLE",
             If(abort,
@@ -314,11 +322,11 @@ class DiskReadDMA(Module, AutoCSR):
                 NextValue(rx_wait, 0),
                 If(self.usb_rx_data == FT_MAGIC,
                     NextState("OP"),
-                ).Elif((self.usb_rx_data != nblk_q[rxptr]) |
-                       (hdr_lba != lba_q[rxptr]),
+                ).Elif((self.usb_rx_data != rx_nblk) |
+                       (hdr_lba != rx_lba),
                     NextState("HUNT"),
                 ).Else(
-                    NextValue(pay_left, nblk_q[rxptr] << 7),
+                    NextValue(pay_left, rx_nblk << 7),
                     NextState("PAY"),
                 ),
             ).Elif(rx_wait == timeout_cycles - 1,
@@ -392,8 +400,8 @@ class DiskReadDMA(Module, AutoCSR):
         self.submodules.pcie = pcie = FSM(reset_state="IDLE")
         pcie.act("IDLE",
             If(fifo.source.valid & ~abort,
-                NextValue(words_left, nblk_q[rptr] << 7),
-                NextValue(addr, addr_q[rptr]),
+                NextValue(words_left, wr_nblk << 7),
+                NextValue(addr, wr_addr),
                 NextState("PLAN"),
             )
         )

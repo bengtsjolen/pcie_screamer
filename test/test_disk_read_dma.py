@@ -403,19 +403,45 @@ class TestDiskReadDMA(unittest.TestCase):
         self.assertLessEqual(cycles[-1] - cycles[0], 256 * 2 + 16 * 2)
 
     def test_more_commands_than_slots_wait_their_turn(self):
-        # Four commands of sixteen chunks is twice what the queue holds. The
-        # third is pushed as the first retires, and nothing is lost.
-        groups = [[(0x100000 * (c + 1) + 0x200 * i, 100 * c + i, 1) for i in range(16)]
-                  for c in range(4)]
+        # Five commands of eighteen chunks do not fit the queue. The later
+        # ones are pushed as the first retire, and nothing is lost.
+        groups = [[(0x100000 * (c + 1) + 0x200 * i, 100 * c + i, 1) for i in range(18)]
+                  for c in range(5)]
         self.assertGreater(sum(len(g) for g in groups), SLOTS)
         self._transfer(groups, 0.7, 0.8)
 
-    def test_four_commands_of_whole_pages(self):
-        # The other way to batch four: 4 KiB chunks, eight per command, so
-        # all four header bursts leave before the first payload comes back.
+    def test_eight_commands_of_whole_pages(self):
+        # What the firmware does by default: 4 KiB chunks, and every header
+        # burst leaves before the first payload comes back.
         groups = [[(0x100000 * (c + 1) + 0x1000 * i, 64 * c + 8 * i, 8) for i in range(2)]
-                  for c in range(4)]
+                  for c in range(8)]
         self._transfer(groups, 0.8, 0.9)
+
+    def test_a_full_queue_reports_no_room_and_then_all_of_it(self):
+        # The free count has to hold SLOTS itself, or an empty queue reads
+        # as a full one.
+        seen = {}
+
+        def host(dut):
+            seen["empty"] = (yield dut.status.fields.slots)
+            for i in range(SLOTS):
+                yield from _push(dut, 0x1000 * (i + 1), i, 1)
+            yield
+            seen["full"] = (yield dut.status.fields.slots)
+            # One more is ignored, not wrapped onto the first.
+            yield from _push(dut, 0xdead000, 999, 1)
+            yield
+            seen["over"] = (yield dut.status.fields.slots)
+            yield from _csr_write(dut.cancel, 1)
+            for _ in range(4):
+                yield
+            seen["cancelled"] = (yield dut.status.fields.slots)
+
+        def usb(dut):
+            yield
+
+        self._run(host, usb, limit=10)
+        self.assertEqual(seen, {"empty": SLOTS, "full": 0, "over": 0, "cancelled": SLOTS})
 
     def test_skips_junk_and_a_mismatched_header(self):
         # Leftover payload and a DATA header for a different LBA must not

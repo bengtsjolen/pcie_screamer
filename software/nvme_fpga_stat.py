@@ -10,7 +10,7 @@ the kernel's admin passthrough, so the nvme driver stays bound. Needs root.
     nvme_fpga_stat.py                       print the counters and settings
     nvme_fpga_stat.py --delay 2000          set the MSI delay (cycles)
     nvme_fpga_stat.py --chunk 4096          bytes per USB read, 2048 or 4096
-    nvme_fpga_stat.py --batch 4             commands per round, 1..4
+    nvme_fpga_stat.py --batch 8             commands per round, 1..8
     nvme_fpga_stat.py -- dd if=... of=...   profile one command
 
 The device is found by PCI address, never by nvmeN index.
@@ -39,7 +39,11 @@ IRQ_DELAY_FID = 0xC0
 CHUNK_FID = 0xC1
 BATCH_FID = 0xC2
 PROF_MAGIC = 0x464F5250
-LOG_WORDS = 16
+LOG_WORDS = 18
+
+# How the firmware fetches queue entries and PRP lists: one request per
+# dword until bursts have passed its self-check, then one request per read.
+BURST_STATES = ("not trusted yet", "in use", "switched off after a fault")
 
 PHASES = (
     "fetch submission entries",
@@ -94,7 +98,17 @@ def read_profile(fd):
         "phases": words[6:6 + len(PHASES)],
         "chunk": words[12],
         "batch": words[13],
+        "burst": words[14],
+        "burst_reads": words[15],
+        "burst_passes": words[16],
+        "burst_faults": words[17],
     }
+
+
+def burst_line(prof):
+    state = BURST_STATES[prof["burst"]] if prof["burst"] < len(BURST_STATES) else "?"
+    return (f"burst reads {state}: {prof['burst_reads']} done, self-check "
+            f"{prof['burst_passes']} passed, {prof['burst_faults']} faults")
 
 
 def report(before, after):
@@ -107,6 +121,7 @@ def report(before, after):
     wall = delta(before["now"], after["now"]) * us
     print(f"commands {cmds}  rounds {rounds}  MSI delay {after['delay']} cycles  "
           f"chunk {after['chunk']}  batch {after['batch']}")
+    print(burst_line(after))
     if not cmds:
         return
     spent = [delta(a, b) * us for a, b in zip(before["phases"], after["phases"])]
@@ -124,7 +139,7 @@ def main():
     ap.add_argument("--pci", default="0000:16:00.0", help="PCI address of the FPGA")
     ap.add_argument("--delay", type=int, help="set the MSI delay in sys clock cycles")
     ap.add_argument("--chunk", type=int, choices=(2048, 4096), help="bytes per USB read")
-    ap.add_argument("--batch", type=int, choices=(1, 2, 3, 4), help="commands staged per round")
+    ap.add_argument("--batch", type=int, choices=range(1, 9), help="commands staged per round")
     ap.add_argument("command", nargs="*", help="command to profile (after --)")
     args = ap.parse_args()
 
@@ -148,6 +163,7 @@ def main():
             print(f"MSI delay {prof['delay']} cycles, chunk {prof['chunk']} bytes, "
                   f"batch {prof['batch']}; {prof['commands']} commands "
                   f"in {prof['rounds']} rounds")
+            print(burst_line(prof))
             for name, cycles in zip(PHASES, prof["phases"]):
                 print(f"{name:<28}{cycles:>12} cycles")
         return 0

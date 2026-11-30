@@ -126,10 +126,12 @@ static void put_hex(uint32_t value, int digits)
 #define DMA_ERROR   (1u << 2)
 
 #ifdef DISK_BACKEND_FT601
-#define DISK_DMA_BUSY   (1u << 0)
-#define DISK_DMA_ERROR  (1u << 2)
-/* status.accept is bit 9: push/flush are ignored until the header burst ends. */
-#define DISK_DMA_ACCEPT (1u << 9)
+/* Bit positions come from the generated header. The free-slot field grows
+ * with the queue, and `accept` sits above it. */
+#define DISK_DMA_BUSY   (1u << CSR_DISK_DMA_STATUS_BUSY_OFFSET)
+#define DISK_DMA_ERROR  (1u << CSR_DISK_DMA_STATUS_ERROR_OFFSET)
+/* Push and flush are ignored until the header burst ends. */
+#define DISK_DMA_ACCEPT (1u << CSR_DISK_DMA_STATUS_ACCEPT_OFFSET)
 #endif
 
 /* The disk writer and the host DMA engine are separate crossbar masters. The
@@ -197,8 +199,9 @@ static int dma_wait(void)
 	}
 }
 
-/* Read `ndw` DWORDs from host memory at `addr` into `dst`. */
-static int host_read(uint64_t addr, uint32_t *dst, unsigned ndw)
+/* One engine read. `burst` asks for a single request for the whole read
+ * and not one per dword. */
+static int host_read_raw(uint64_t addr, uint32_t *dst, unsigned ndw, int burst)
 {
 	unsigned i;
 
@@ -210,6 +213,7 @@ static int host_read(uint64_t addr, uint32_t *dst, unsigned ndw)
 	host_dma_addr_hi_write((uint32_t)(addr >> 32));
 	host_dma_length_write(ndw);
 	host_dma_we_write(0);
+	host_dma_burst_write(burst ? 1 : 0);
 	host_dma_start_write(1);
 	if (dma_wait())
 		return -1;
@@ -219,6 +223,73 @@ static int host_read(uint64_t addr, uint32_t *dst, unsigned ndw)
 		dst[i] = host_dma_buf_rdata_read();
 	}
 	return 0;
+}
+
+/* Burst reads are only trusted after this image has seen them return what
+ * the one-dword reads return. Every admin submission entry is fetched both
+ * ways and compared. Reads on the IO path use a burst after BURST_TRUST
+ * checks in a row agreed, and never again after one that did not. */
+#define HOST_BURST_MAX 32u
+#define BURST_TRUST    4u
+static uint32_t burst_passes;   /* admin entries that read the same both ways */
+static uint32_t burst_faults;   /* a mismatch, or a burst the engine failed */
+static uint32_t burst_reads;    /* reads done as a burst on the fast path */
+
+static int burst_trusted(void)
+{
+	return burst_faults == 0 && burst_passes >= BURST_TRUST;
+}
+
+/* The engine takes a burst of whole 64-bit beats. A request must also stay
+ * inside one 4 KiB page. */
+static int burst_fits(uint64_t addr, unsigned ndw)
+{
+	uint32_t off = (uint32_t)addr & (PAGE_SIZE - 1);
+
+	return !(addr & 7) && !(ndw & 1) && ndw >= 2 && ndw <= HOST_BURST_MAX &&
+	       off + ndw * 4 <= PAGE_SIZE;
+}
+
+/* Read `ndw` DWORDs from host memory at `addr` into `dst`. */
+static int host_read(uint64_t addr, uint32_t *dst, unsigned ndw)
+{
+	if (burst_trusted() && burst_fits(addr, ndw)) {
+		if (!pcie_phy_bus_master_enable_read() || host_dma_blocked())
+			return -1;
+		if (!host_read_raw(addr, dst, ndw, 1)) {
+			burst_reads++;
+			return 0;
+		}
+		/* The controller being stopped also ends a read early. That
+		 * is not the burst's fault. */
+		if (ctrl_stopping())
+			return -1;
+		burst_faults++;
+	}
+	return host_read_raw(addr, dst, ndw, 0);
+}
+
+/* `ref` holds the 16 dwords at `addr` as the one-dword reads returned them. */
+static void burst_selfcheck(uint64_t addr, const uint32_t *ref)
+{
+	uint32_t got[16];
+	unsigned i;
+
+	if (burst_faults || !burst_fits(addr, 16))
+		return;
+	if (host_read_raw(addr, got, 16, 1)) {
+		if (!ctrl_stopping() && pcie_phy_bus_master_enable_read())
+			burst_faults++;
+		return;
+	}
+	for (i = 0; i < 16; i++) {
+		if (got[i] != ref[i]) {
+			burst_faults++;
+			return;
+		}
+	}
+	if (burst_passes < 0xffffffffu)
+		burst_passes++;
 }
 
 /* Write `ndw` DWORDs from `src` to host memory at `addr`. */
@@ -318,11 +389,11 @@ static void ft_poll(void)
  * command that will be committed, then push. Push itself is CSRs only, so
  * the later commands' headers can go out while the first payload is still
  * on the PCIe link. */
-#define FT_BATCH_MAX 4
+#define FT_BATCH_MAX 8
 /* A 32 KiB command that starts inside a page touches nine pages, and with
  * 2 KiB chunks its first and last page can each be two pieces. The list has
  * room for a full batch of those. It used to hold 32, so the second of two
- * such commands was failed for lack of room. The engine itself holds 32:
+ * such commands was failed for lack of room. The engine itself holds 64:
  * a push beyond that waits until earlier chunks have retired. */
 #define FT_CMD_CHUNKS 18
 #define FT_MAX_CHUNKS (FT_BATCH_MAX * FT_CMD_CHUNKS)
@@ -330,8 +401,8 @@ static void ft_poll(void)
  * when the CPU moved the words, which is why 2 KiB can still be selected.
  * Through the DMA engine a whole device read at 4 KiB matches the image. */
 static unsigned ft_chunk_bytes = 4096;
-/* How many commands are staged before the first is pushed (BATCH_FID). Four
- * commands of whole pages are 32 chunks, exactly what the engine holds, so
+/* How many commands are staged before the first is pushed (BATCH_FID). Eight
+ * commands of whole pages are 64 chunks, exactly what the engine holds, so
  * every header burst leaves before the first payload comes back. */
 static int ft_batch = FT_BATCH_MAX;
 static struct {
@@ -343,8 +414,10 @@ static int ft_qn;
 
 static int disk_slots(void)
 {
-	/* status.slots is 6 bits at [8:3]. A full queue of 32 must not read as 0. */
-	return (disk_dma_status_read() >> 3) & 0x3f;
+	/* The field is wide enough to hold the queue size itself, so an
+	 * empty queue does not read as a full one. */
+	return (disk_dma_status_read() >> CSR_DISK_DMA_STATUS_SLOTS_OFFSET) &
+	       ((1u << CSR_DISK_DMA_STATUS_SLOTS_SIZE) - 1);
 }
 
 static int disk_dma_push(uint64_t addr, uint32_t lba, uint32_t nblocks)
@@ -750,6 +823,11 @@ static void build_prof_log(void)
 		idbuf[6 + i] = prof_cycles[i];
 	idbuf[12] = ft_chunk_bytes;
 	idbuf[13] = (uint32_t)ft_batch;
+	/* Burst reads: 0 not yet trusted, 1 in use, 2 switched off by a fault. */
+	idbuf[14] = burst_faults ? 2u : (burst_trusted() ? 1u : 0u);
+	idbuf[15] = burst_reads;
+	idbuf[16] = burst_passes;
+	idbuf[17] = burst_faults;
 }
 
 /* Vendor features. Only called between commands, with the writer idle. */
@@ -995,8 +1073,13 @@ static void service_admin_sq(void)
 {
 	uint16_t tail = (uint16_t)(NVME_REG(REG_SQ0TDBL) & 0xffff);
 	while (asq.pos != tail) {
-		if (host_read(asq.base + (uint32_t)asq.pos * 64, sqe, 16))
+		uint64_t addr = asq.base + (uint32_t)asq.pos * 64;
+
+		/* Always one dword per request here: this is the reference the
+		 * burst read of the same entry is compared with. */
+		if (host_read_raw(addr, sqe, 16, 0))
 			return;
+		burst_selfcheck(addr, sqe);
 		asq.pos++;
 		if (asq.pos >= asq.size)
 			asq.pos = 0;
@@ -1011,9 +1094,11 @@ static int io_take_sqe(void)
 
 	if (iosq.pos == tail)
 		return 0;
-	/* An IO command is decoded from CDW0 and CDW6..12. The last three
-	 * words are not fetched; each one is its own request on the link. */
-	if (host_read(iosq.base + (uint32_t)iosq.pos * 64, sqe, 13))
+	/* An IO command is decoded from CDW0 and CDW6..12. One dword at a
+	 * time, the last three are not fetched: each is its own request on
+	 * the link. As a burst the whole entry is one request. */
+	if (host_read(iosq.base + (uint32_t)iosq.pos * 64, sqe,
+		      burst_trusted() ? 16 : 13))
 		return -1;
 	iosq.pos++;
 	if (iosq.pos >= iosq.size)

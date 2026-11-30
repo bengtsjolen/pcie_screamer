@@ -60,9 +60,10 @@ WIRE_HEADER = struct.Struct(">IIII")
 # pins, after the CPU-link byte swap, so either order can show up.
 _PAD_A = 0x66665555
 _PAD_B = 0x55556666
-# One burst is at most 32 READs of 8 blocks. The reply buffer holds four.
+# One burst is at most 32 READs of 8 blocks. The reply buffer holds eight,
+# which is how many commands the firmware stages in one round.
 BURST_BYTES = 32 * (HEADER.size + MAX_BLOCKS * BLOCK)
-OUT_BYTES = 4 * BURST_BYTES
+OUT_BYTES = 8 * BURST_BYTES
 HELLO_PERIOD = 20.0      # seconds of silence before HELLO is repeated
 STALE_BURST = 1.0        # seconds before a burst with no END is given up
 STATS_IDLE = 0.5         # seconds of silence that end a run of writes
