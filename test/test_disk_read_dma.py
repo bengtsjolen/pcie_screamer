@@ -57,8 +57,15 @@ def _flush(dut):
     yield from _csr_write(dut.flush, 1)
 
 
+def _bswap(word):
+    return (((word & 0xff) << 24) | ((word & 0xff00) << 8) |
+            ((word >> 8) & 0xff00) | ((word >> 24) & 0xff))
+
+
 def _reply(lba, nblocks, payload):
-    return [FT_PAD, FT_MAGIC, FT_OP_DATA, lba, nblocks] + list(payload)
+    # What the link delivers for a file-order image: the header is logical,
+    # and each payload word is byte-reversed. The engine swaps the payload.
+    return [FT_PAD, FT_MAGIC, FT_OP_DATA, lba, nblocks] + [_bswap(w) for w in payload]
 
 
 class TestDiskReadDMA(unittest.TestCase):

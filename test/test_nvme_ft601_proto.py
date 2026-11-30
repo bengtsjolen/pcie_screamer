@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "software"))
 
 from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
-                               OP_HELLO, OP_READ, _on_wire, pack_data,
+                               OP_HELLO, OP_READ, _on_wire, open_image, pack_data,
                                pack_hello, pack_replies, parse_header,
                                swap_words, take_burst, wire_to_words)
 
@@ -28,12 +28,12 @@ class TestFt601Protocol(unittest.TestCase):
         self.assertEqual((op, lba, n), (OP_DATA, 1, 2))
         self.assertEqual(blob[16:], image[BLOCK:3 * BLOCK])
 
-    def test_pre_swapped_image_matches_a_per_batch_swap(self):
+    def test_reply_header_is_swapped_and_the_payload_is_the_file(self):
         raw = bytes([i & 0xff for i in range(BLOCK * 4)])
-        image = swap_words(raw)
-        payload = pack_data(image, 1, 2)
-        sent = swap_words(payload[:16]) + payload[16:]
-        self.assertEqual(sent, _on_wire(pack_data(raw, 1, 2)))
+        out = bytearray(BLOCK * 4)
+        n = pack_replies(out, 0, raw, [(1, 2)])
+        logical = pack_data(raw, 1, 2)
+        self.assertEqual(bytes(out[:n]), _on_wire(logical[:16]) + logical[16:])
 
     def test_read_past_the_end_is_rejected(self):
         image = bytes(BLOCK * 2)
@@ -102,12 +102,61 @@ class TestFt601Protocol(unittest.TestCase):
 
     def test_packed_replies_match_the_per_read_swap(self):
         raw = bytes([(i * 7) & 0xff for i in range(BLOCK * 16)])
-        image = swap_words(raw)
         reads = [(0, 4), (4, 4), (9, 1)]
         out = bytearray(BLOCK * 32)
-        n = pack_replies(out, 0, memoryview(image), reads)
-        want = b"".join(_on_wire(pack_data(raw, lba, count)) for lba, count in reads)
+        n = pack_replies(out, 0, raw, reads)
+        want = b"".join(_on_wire(pack_data(raw, lba, count)[:16]) + pack_data(raw, lba, count)[16:]
+                        for lba, count in reads)
         self.assertEqual(bytes(out[:n]), want)
+
+    def test_back_to_back_replies_do_not_keep_the_previous_sector(self):
+        first = bytes([0x01, 0x02, 0x03, 0x04]) * (BLOCK // 4)
+        second = bytes([0xAA, 0xBB, 0xCC, 0xDD]) * (BLOCK // 4)
+        out = bytearray(BLOCK * 4)
+        pack_replies(out, 0, first, [(0, 1)])
+        n = pack_replies(out, 0, second, [(0, 1)])
+        logical = pack_data(second, 0, 1)
+        self.assertEqual(bytes(out[:n]), _on_wire(logical[:16]) + logical[16:])
+
+    def test_mapped_image_matches_bytes_and_pads_a_short_tail(self):
+        import tempfile
+        raw = bytes(range(256)) * 2 + bytes([0x11, 0x22, 0x33, 0x44, 0x55])
+        padded = raw + bytes(BLOCK * 2 - len(raw))
+        fd, path = tempfile.mkstemp()
+        try:
+            os.write(fd, raw)
+            os.close(fd)
+            image = open_image(path)
+            try:
+                self.assertEqual(image.file_size, len(raw))
+                self.assertEqual(len(image), BLOCK * 2)
+                out_m = bytearray(BLOCK * 8)
+                out_b = bytearray(BLOCK * 8)
+                reads = [(0, 1), (1, 1)]
+                n1 = pack_replies(out_m, 0, image, reads)
+                n2 = pack_replies(out_b, 0, padded, reads)
+                self.assertEqual(n1, n2)
+                self.assertEqual(bytes(out_m[:n1]), bytes(out_b[:n2]))
+                # Second block on disk is 11 22 33 44 55 then zeros, and that
+                # is what goes on the wire. The FPGA swaps the words.
+                payload = bytes(out_m[HEADER.size + BLOCK + HEADER.size:
+                                       HEADER.size + BLOCK + HEADER.size + 8])
+                self.assertEqual(payload, bytes([0x11, 0x22, 0x33, 0x44,
+                                                  0x55, 0x00, 0x00, 0x00]))
+            finally:
+                image.close()
+        finally:
+            os.unlink(path)
+
+    def test_an_empty_image_is_refused(self):
+        import tempfile
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        try:
+            with self.assertRaises(SystemExit):
+                open_image(path)
+        finally:
+            os.unlink(path)
 
     def test_rejected_read_gets_an_error_header(self):
         image = bytes(BLOCK * 2)

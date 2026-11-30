@@ -81,7 +81,7 @@ FT601 build only:
 |---|---|
 | `gateware/disk_read_dma.py` | `DiskReadDMA`: sends READ headers, posts the replies to host memory |
 | `gateware/ft601.py` | `FT601Sync` PHY (shared with the pcileech designs) |
-| `software/nvme_ft601_server.py` | Host side: serves an image file over the FT601 |
+| `software/nvme_ft601_server.py` | Host side: maps a plain disk image and serves it over the FT601 |
 | `software/nvme_fpga_stat.py` | Read-path profile, fault record and tuning knobs, through the nvme driver |
 | `test/test_disk_read_dma.py` | Migen sim for `DiskReadDMA`, including timeouts and cancels |
 | `test/test_ft601_phy.py` | `FT601Sync` against a model of the chip that fills up |
@@ -202,10 +202,18 @@ writes behind the CPU's back.
 
 `python soc_nvme_squirrel.py --ft601 --build` is the same controller with the
 disk ROM left out. Block data comes from `software/nvme_ft601_server.py`,
-which serves an image file over the FT601 (pipes `0x02` / `0x82`, the same
-ones as `software/ft601.c`). The message layout is a 16-byte header
-(`magic 0x314D564E`, opcode, two arguments) documented at the top of that
-server and in `software/soc_nvme/main.c`.
+which maps a plain disk image and serves it over the FT601 (pipes `0x02` /
+`0x82`, the same ones as `software/ft601.c`). The file is not loaded and
+not rewritten, so it can be larger than the machine's RAM. A short last
+block is zero-padded in the reply only. The message layout is a 16-byte
+header (`magic 0x314D564E`, opcode, two arguments) documented at the top of
+that server and in `software/soc_nvme/main.c`.
+
+DATA payload bytes are copied from the file as they are. The FT601 link
+byte-swaps every word, and `DiskReadDMA` swaps each payload word back, so
+the drive serves the file's own bytes. Header words are still byte-swapped
+by the server and restored by the link. The server does not swap the
+sectors.
 
 Until the server has sent HELLO the controller leaves CSTS.RDY clear and
 issues no host DMA. CAP.TO is 1 on this bitstream, so Linux waits about a
@@ -224,8 +232,10 @@ commands per round (MDTS is 32 KiB), splits each along its PRP pages into
 chunks of at most 4 KiB, and queues them in `DiskReadDMA` (64 slots). The
 engine sends one READ header per chunk and an END per command, the server
 answers every burst that has fully arrived in one USB transfer, and the
-engine posts the payload to host memory as 128-byte Memory Writes. Only the
-reply to the oldest outstanding READ is written, anything else is skipped.
+engine posts the payload to host memory as 128-byte Memory Writes. Payload
+words have been byte-swapped by the link on the way in, and the engine
+swaps them back before the write. Only the reply to the oldest outstanding
+READ is written, anything else is skipped.
 Completion entries and the MSI follow when the round's payload is written.
 
 If replies are owed and no word arrives for 100 ms, the engine stops.
@@ -268,6 +278,8 @@ header burst does not add up, and its recent transfers on SIGUSR1.
 
 Squirrel (XC7A35T) in a Linux 6.8 host, Gen2 x1, FT601 on a USB3 port of the
 same host, 1152 MiB image, `intel_iommu=off`. Server in Python over libusb.
+These builds still swap payload words in the server. The mapped-image build
+further down moves that swap into the FPGA.
 
 Builds, all with the PHY fix below:
 
@@ -317,6 +329,26 @@ The defaults sit on a plateau near 150 MB/s. The 50 MB/s target is met, the
   128 slots.
 - Staging the next round while the payload of this one is written. Blocked
   on the overlap corruption under Known limitations.
+
+### Mapped image
+
+The payload swap now lives in `DiskReadDMA`, and the server maps the file
+instead of loading and rewriting it. `lite` with timer waits rebuilt at
+6333 LUTs (30.4%), 4822 registers, 45.5 BRAM tiles, firmware 7440 bytes,
+setup slack 0.523 ns, hold slack 0.033 ns. The 7 ps skew inside the PCIe
+hard block is unchanged.
+
+Before the first read the server used 15 MB. The whole 1152 MiB image
+hashes equal to the file, and a warm `dd` direct, bs=1M, reads at 152 MB/s.
+
+The reply deadline is 100 ms. The first read, while the file's pages were
+still on disk, missed it: 26 rounds failed and the engine gave up 16
+times, the first of them on LBA 0 with no word received, 100 ms in and
+after no good rounds. Linux retried, so the hashes match. One header burst
+in that pass arrived with more READs than its END claimed. A following
+256 MiB read, pages resident, added no faults and no odd bursts. An image
+larger than RAM will hit the same deadline whenever a reply takes longer
+than 100 ms.
 
 ### The lost header word
 

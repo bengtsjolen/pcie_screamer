@@ -421,6 +421,7 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
  *   opcode 1 HELLO  a = block count, b = block size (host → FPGA)
  *   opcode 2 READ   a = LBA,         b = block count (FPGA → host)
  *   opcode 3 DATA   a = LBA,         b = block count, then b*128 words
+ *                    copied from the disk file. The disk engine swaps them.
  *   opcode 4 ERROR  a = LBA,         b = code
  * One request is outstanding at a time. With no HELLO yet, callers fail
  * immediately so boot (server not running) does not wait out the admin timeout.

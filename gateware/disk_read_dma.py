@@ -14,7 +14,10 @@
 # A one-dword write is a single beat in dat[31:0], which is the path the
 # existing host DMA already uses.
 #
-# USB words are logical little-endian. FT601CpuLink swaps them on the wire.
+# Header words are logical little-endian. FT601CpuLink swaps every word on
+# the wire, and the server swaps headers to match. Payload bytes are the
+# disk file unchanged, so after the link's swap each payload word is
+# byte-reversed. PAY swaps it back and the PCIe write is the file's own bytes.
 #
 # The receive parser stays aligned by ignoring every word that is not the
 # header of the oldest outstanding request. A leftover payload, a pad word,
@@ -377,7 +380,11 @@ class DiskReadDMA(Module, AutoCSR):
         rx.act("PAY",
             self.usb_rx_ready.eq(fifo.sink.ready),
             fifo.sink.valid.eq(self.usb_rx_valid),
-            fifo.sink.data.eq(self.usb_rx_data),
+            # The server copies the file as stored. The link has byte-swapped
+            # the word, as it does every word; undo that so host memory gets
+            # the file's own bytes.
+            fifo.sink.data.eq(Cat(self.usb_rx_data[24:32], self.usb_rx_data[16:24],
+                                  self.usb_rx_data[8:16], self.usb_rx_data[0:8])),
             If(abort,
                 NextState("HUNT"),
             ).Elif(self.usb_rx_valid & fifo.sink.ready,

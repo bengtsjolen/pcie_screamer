@@ -34,6 +34,13 @@ sits out the admin timeout.
 libftd3xx is used when it loads. Otherwise the server talks to the FT601
 directly with libusb: interface 1, bulk OUT 0x02 and bulk IN 0x82.
 
+The image file is a plain disk image and it is mapped, not loaded, so it
+can be larger than the machine's RAM. DATA payload bytes are copied from
+the file as they are. The FPGA byte-swaps each payload word; this process
+does not. Headers are still byte-swapped per word on the way out, and the
+FPGA link swaps those back, so a header uint32 here is the same uint32 in
+firmware.
+
 Usage:
     software/nvme_ft601_server.py disk.img
 """
@@ -42,6 +49,7 @@ import argparse
 import array
 import collections
 import ctypes
+import mmap
 import signal
 import struct
 import sys
@@ -100,20 +108,65 @@ def swap_words(blob):
     return words.tobytes()
 
 
-def load_image(path):
-    """Read a disk image and keep it in wire order.
+# Zeros for the padded tail of a short file. The file itself is not written.
+_ZERO = bytes(MAX_BLOCKS * BLOCK)
 
-    The file is padded to a whole number of 512-byte blocks, then every word
-    is swapped once. A DATA reply is that slice plus a 16-byte header, with
-    no further walk of the sector bytes.
+
+class DiskImage:
+    """A disk image mapped from its file, in the file's own byte order.
+
+    Nothing is read until a reply copies it, and the file is not modified.
+    The size served is a whole number of 512-byte blocks; a short last block
+    is zero-padded. The map occupies address space of the file's size, not
+    RAM: pages come in as they are served, so the image can be larger than
+    memory.
     """
-    with open(path, "rb") as f:
-        data = f.read()
-    if len(data) % BLOCK:
-        data += bytes(BLOCK - (len(data) % BLOCK))
-    if not data:
-        raise SystemExit(f"{path} is empty")
-    return swap_words(data)
+
+    def __init__(self, path):
+        self.path = path
+        self._file = open(path, "rb")
+        self.file_size = self._file.seek(0, 2)
+        if self.file_size <= 0:
+            self._file.close()
+            raise SystemExit(f"{path} is empty")
+        self._map = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        # A core dump of this process would otherwise include the whole image.
+        if hasattr(self._map, "madvise"):
+            self._map.madvise(mmap.MADV_DONTDUMP)
+        self.view = memoryview(self._map)
+        self.size = (self.file_size + BLOCK - 1) // BLOCK * BLOCK
+
+    def __len__(self):
+        return self.size
+
+    def close(self):
+        self.view.release()
+        self._map.close()
+        self._file.close()
+
+
+def open_image(path):
+    return DiskImage(path)
+
+
+def _put_payload(out, n, image, start, nbytes):
+    """Copy `nbytes` of the image at `start` into `out`, byte for byte.
+
+    The FPGA byte-swaps these words. A short tail is zero-padded; the file
+    is not modified.
+    """
+    if isinstance(image, DiskImage):
+        src, limit = image.view, image.file_size
+    else:
+        src, limit = image, len(image)
+    end = start + nbytes
+    if end <= limit:
+        out[n:n + nbytes] = src[start:end]
+        return
+    have = max(0, limit - start)
+    if have:
+        out[n:n + have] = src[start:start + have]
+    out[n + have:n + nbytes] = _ZERO[:nbytes - have]
 
 
 def pack_hello(nblocks):
@@ -189,8 +242,9 @@ def take_burst(words, odd=None):
 def pack_replies(out, n, image, reads):
     """Write the wire-order reply to each read into `out` at offset `n`.
 
-    `image` is already in wire order, so a DATA reply is a 16-byte header
-    and a straight copy of the sectors. Returns the new offset.
+    `image` is the disk in file order: bytes, or a mapped `DiskImage`. A
+    DATA reply is a byte-swapped header plus the sectors copied unchanged.
+    Returns the new offset.
     """
     size = len(image)
     for lba, count in reads:
@@ -203,7 +257,7 @@ def pack_replies(out, n, image, reads):
             continue
         WIRE_HEADER.pack_into(out, n, MAGIC, OP_DATA, lba, count)
         n += HEADER.size
-        out[n:n + nbytes] = image[start:start + nbytes]
+        _put_payload(out, n, image, start, nbytes)
         n += nbytes
     return n
 
@@ -247,8 +301,7 @@ class _Ft601:
     TIMEOUT_MS = 1000
 
     def write(self, data, n=None):
-        # `data` is already wire order. HELLO and ERROR are swapped by the
-        # caller; sector bytes were swapped once when the image was loaded.
+        # Headers in `data` are wire order. Sector bytes are the file's own.
         if n is None:
             n = len(data)
         buf = ctypes.create_string_buffer(bytes(data[:n]), n)
@@ -438,8 +491,10 @@ def serve(dev, image):
     hello = swap_words(pack_hello(nblocks))
     while not dev.write(hello):
         time.sleep(0.2)
-    print(f"serving {nblocks} blocks ({len(image)} bytes)", flush=True)
-    view = memoryview(image)
+    note = ""
+    if isinstance(image, DiskImage) and image.file_size != len(image):
+        note = f", file is {image.file_size} bytes"
+    print(f"serving {nblocks} blocks ({len(image)} bytes{note})", flush=True)
     out = bytearray(OUT_BYTES)
     words = []
     last_data = last_hello = time.monotonic()
@@ -463,7 +518,7 @@ def serve(dev, image):
             reads = take_burst(words, odd)
             if reads is None:
                 break
-            n = pack_replies(out, n, view, reads)
+            n = pack_replies(out, n, image, reads)
             answered.append(reads)
         k = len(answered)
         if odd:
@@ -519,23 +574,27 @@ def serve(dev, image):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("image", help="Disk image file (padded up to 512-byte blocks)")
+    parser.add_argument("image", help="Plain disk image file. Mapped, not loaded.")
     parser.add_argument("--lib", default="libftd3xx.so",
                         help="libftd3xx shared library (default: libftd3xx.so on the loader path)")
     args = parser.parse_args()
-    image = load_image(args.image)
+    image = open_image(args.image)
+    dev = None
     try:
-        dev = _Ft601(args.lib)
-        print(f"opened FT601 via {args.lib}", flush=True)
-    except OSError as exc:
-        print(f"{args.lib} unavailable ({exc}); using libusb", flush=True)
-        dev = _LibusbFt601()
-    try:
-        serve(dev, image)
-    except KeyboardInterrupt:
-        print("stopped", flush=True)
+        try:
+            dev = _Ft601(args.lib)
+            print(f"opened FT601 via {args.lib}", flush=True)
+        except OSError as exc:
+            print(f"{args.lib} unavailable ({exc}); using libusb", flush=True)
+            dev = _LibusbFt601()
+        try:
+            serve(dev, image)
+        except KeyboardInterrupt:
+            print("stopped", flush=True)
     finally:
-        dev.close()
+        if dev is not None:
+            dev.close()
+        image.close()
 
 
 if __name__ == "__main__":

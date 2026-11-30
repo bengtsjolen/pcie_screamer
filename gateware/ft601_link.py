@@ -7,7 +7,9 @@
 #
 # The first USB byte lands on data[7:0]. Swapping here means a logical
 # little-endian uint32 is big-endian on the wire. The host server swaps
-# each word as well, so the uint32 firmware writes is the uint32 it reads.
+# header words to match, so the uint32 firmware writes is the uint32 it
+# reads. Disk payload is not swapped by the server; DiskReadDMA swaps
+# those words back after this link.
 
 from migen import *
 
