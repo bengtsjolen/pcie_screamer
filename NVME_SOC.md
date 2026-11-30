@@ -1,8 +1,9 @@
 # NVMe read-only disk endpoint SoC (Squirrel)
 
-Date: 2026-11-28
-Status: **Phase 0+1 implemented**, elaboration- and simulation-verified; hardware
-bring-up pending (no Vivado in the dev environment).
+Date: 2026-11-30
+Status: **Phases 0–2 run on hardware.** Linux enumerates the Squirrel as an
+NVMe drive from the in-bitstream image, and from a host image over FT601 at
+about 150 MB/s. Measurements are under [Results](#results-2026-11-30).
 
 `soc_nvme_squirrel.py` turns the LambdaConcept PCIe Screamer **Squirrel**
 (XC7A35T) into a PCIe **NVMe controller** that the host enumerates as a real
@@ -49,10 +50,14 @@ host NVMe driver ── PCIe Gen2 x1 ──▶ S7PCIEPHY  (class 0x010802, MSI)
 - **Host-memory DMA.** `gateware/pcie_host_dma.py` (`PCIeHostDMA`) is a
   CPU-driven engine on a LitePCIe crossbar master port. It reads submission-queue
   entries and PRP lists from host memory and writes read data and completion-queue
-  entries back. One DWORD per TLP (simple and correct); 64-bit host addressing is
+  entries back. One DWORD per TLP, plus a burst read (one MRd for up to 32
+  dwords) for queue entries and PRP lists. Firmware reads every admin entry
+  both ways, uses bursts on the IO path only after four in a row agreed, and
+  not again after a fault. 64-bit host addressing is
   automatic (the packetizer picks MRd32/MRd64/MWr32/MWr64 from `adr[32:]`).
-- **MSI.** `LitePCIeMSI` + a firmware-pulsed trigger (`nvme_irq`) raise one MSI
-  (vector 0) after each completion.
+- **MSI.** `LitePCIeMSI` raises one MSI (vector 0) per completion. In the ROM
+  build firmware pulses the trigger (`nvme_irq`); in the FT601 build a gateware
+  timer raises it a set number of cycles after the completion entry is written.
 - **Disk image.** `gateware/disk_image.py` builds a dependency-free FAT12 volume
   (default 64 KiB) baked into a read-only BRAM region the CPU reads to serve
   blocks.
@@ -70,11 +75,24 @@ host NVMe driver ── PCIe Gen2 x1 ──▶ S7PCIEPHY  (class 0x010802, MSI)
 | `test/test_disk_image.py` | FAT12 build/parse self-check |
 | `platforms/pcie_squirrel.py` | Board pinout (reused, unchanged) |
 
+FT601 build only:
+
+| File | Role |
+|---|---|
+| `gateware/disk_read_dma.py` | `DiskReadDMA`: sends READ headers, posts the replies to host memory |
+| `gateware/ft601.py` | `FT601Sync` PHY (shared with the pcileech designs) |
+| `software/nvme_ft601_server.py` | Host side: serves an image file over the FT601 |
+| `software/nvme_fpga_stat.py` | Read-path profile, fault record and tuning knobs, through the nvme driver |
+| `test/test_disk_read_dma.py` | Migen sim for `DiskReadDMA`, including timeouts and cancels |
+| `test/test_ft601_phy.py` | `FT601Sync` against a model of the chip that fills up |
+| `test/test_host_dma_stack.py` | Host DMA through LitePCIe's packetizer, depacketizer and host model |
+| `test/test_nvme_ft601_proto.py` | Server message packing and burst parsing |
+
 ## Memory map (device bus)
 
 | Region | Base | Size | Notes |
 |---|---:|---:|---|
-| ROM (firmware) | `0x00000000` | 32 KiB | ~3 KiB used |
+| ROM (firmware) | `0x00000000` | 32 KiB | 7.2–7.4 KiB used in the FT601 build |
 | SRAM (data/stack) | `0x10000000` | 16 KiB | includes 4 KiB identify scratch |
 | `nvme_regs` (BAR0) | `0x20000000` | 8 KiB | host MMIO target + doorbells |
 | `disk_image` | `0x30000000` | 64 KiB | FAT12 volume, read-only |
@@ -114,6 +132,21 @@ venv/bin/python test/test_disk_image.py
 Flash / load use the existing board flow (`platform.create_programmer()`), e.g.
 `--load` (JTAG) or `--flash` (SPI).
 
+### CPU and wait options
+
+Two independent switches trade size against speed. The defaults are the
+smallest build.
+
+| Option | Default | Other | Effect |
+|---|---|---|---|
+| `--cpu-variant` | `minimal` | `lite` | `lite` adds an instruction cache, bypassing and branch prediction: about 520 more LUTs and one more BRAM tile |
+| `--timer-waits` | off | on | Firmware bounds its waits by time on `timer0` and not by spin counts: about 260 more bytes of firmware |
+
+Spin counts are scaled per core (`CPU_SPIN_SCALE` in `soc_nvme_squirrel.py`),
+so both wait modes work on both cores. `standard` and larger variants are
+refused: they have a data cache, and the NVMe registers are RAM the host
+writes behind the CPU's back.
+
 ## Hardware bring-up and test plan
 
 1. Flash the bitstream, then rescan PCIe (or reboot the host).
@@ -135,12 +168,22 @@ Flash / load use the existing board flow (`platform.create_programmer()`), e.g.
 
 ## Known limitations / bring-up caveats
 
-- **Not yet run on hardware** here (no Vivado). The host interop (whether the
-  stock Linux `nvme` driver is fully satisfied by this minimal Identify set) is
-  the main open risk and is expected to need iteration on Identify fields.
-- **Throughput:** the DMA engine issues one TLP per DWORD — correctness-first,
-  slow. A burst MWr/MRd engine can drop in behind the same CSR/buffer interface
-  later. Fine for Phase-1 functional reads.
+- **Host interop:** tested against the stock Linux `nvme` driver only (kernel
+  6.8), Gen2 x1.
+- **Throughput:** the ROM build moves block data one DWORD per TLP, which is
+  slow and fine for its 64 KiB image. The FT601 build posts 128-byte writes
+  from `DiskReadDMA` and is limited by the USB round trips, see below.
+- **Host DMA and disk DMA never overlap.** An image that let the two engines
+  run at the same time corrupted host memory, and that has not been
+  root-caused. Firmware refuses host DMA while the disk engine is busy. This
+  costs speed and must stay until the overlap is understood in simulation.
+- **Timing:** setup and hold are met. Vivado still reports the constraints as
+  not met, for one max-skew check of 7 ps between PIPECLK and USERCLK inside
+  the PCIe hard block. Every build of this design has it.
+- **The FT601 pins have no input delay constraints**, and TXE# is used
+  unregistered.
+- **UART:** the debug console on the Squirrel has not been reliable. The fault
+  record and counters in log page 0xC0 are the tool to use.
 - **64-bit host addressing** is implemented (endpoint `address_width=64`) but
   only simulation-verified; most test hosts will use sub-4 GiB buffers anyway.
 - **PRP:** supports PRP1 + direct PRP2 + a single PRP-list page (≤ MDTS = 32 KiB,
@@ -151,9 +194,9 @@ Flash / load use the existing board flow (`platform.create_programmer()`), e.g.
 - The generated Verilog shows one benign combinational-cycle warning inside the
   stock Xilinx S7 PCIe PHY rx datapath (broken by the hard-IP blackbox), common
   to all LitePCIe S7 designs.
-- **BRAM budget:** disk image 64 KiB ≈ 16 RAMB36; with the PCIe hard IP, CPU
-  memories, and `nvme_regs`, the estimate is comfortably under the XC7A35T's 50
-  tiles, but confirm after a real build and shrink `--disk-size` if needed.
+- **BRAM budget:** the FT601 build uses 44.5 of the XC7A35T's 50 tiles with
+  the `minimal` CPU and 45.5 with `lite`. That leaves little room for a larger
+  ROM or more FIFO.
 
 ## FT601 backend
 
@@ -171,13 +214,135 @@ a boot on a machine that is both the NVMe host and the USB host off the 60 s
 admin timeout. Start the server (it uses libftd3xx if present, otherwise
 libusb on interface 1, endpoints 0x02/0x82), then rescan the Squirrel's bridge.
 
-Disk data does not pass through the CPU. `DiskReadDMA` queues the chunks
-and posts them to host memory as 128-byte Memory Writes. At most two FT601
-reads are outstanding, in 2 KiB chunks, because a longer run of headers
-holds the bus until the payload times out. A 64 MiB direct read of this
-path measured 5.3 MB/s and matched the image. The earlier one-word path
-measured 1.3 MB/s. The target is still 50 MB/s, and closer to 200 MB/s if
-the payload stream does not turn around between chunks.
-
 The ROM bitstream (`python soc_nvme_squirrel.py --build`, no `--ft601`) is
 unchanged and remains the in-bitstream test case.
+
+### Read path
+
+Disk data does not pass through the CPU. Firmware takes up to eight read
+commands per round (MDTS is 32 KiB), splits each along its PRP pages into
+chunks of at most 4 KiB, and queues them in `DiskReadDMA` (64 slots). The
+engine sends one READ header per chunk and an END per command, the server
+answers every burst that has fully arrived in one USB transfer, and the
+engine posts the payload to host memory as 128-byte Memory Writes. Only the
+reply to the oldest outstanding READ is written, anything else is skipped.
+Completion entries and the MSI follow when the round's payload is written.
+
+If replies are owed and no word arrives for 100 ms, the engine stops.
+Firmware cancels the round, waits until the writer has ended the
+packet it was in, and completes the commands with Data Transfer Error. Linux
+retries that status up to five times, so an application sees a slow read and
+no error.
+
+### Bring-up on a host that is also the USB host
+
+On the test machine the server and the NVMe driver run on the same host.
+Enumerating the device twice in one boot, or flashing and rescanning in the
+same boot, has oopsed the kernel there. This sequence has worked every time:
+
+1. With the device idle (not mounted, nothing in flight), remove it:
+   `echo 1 > /sys/bus/pci/devices/<fpga>/remove`. Then flash
+   (`./program.sh <bitstream.bin>`). Do not rescan.
+2. Power-cycle the host. The boot probe ends with `Device not ready; aborting
+   initialisation, CSTS=0x0` and leaves the device unbound.
+3. Start `nvme_ft601_server.py <image>` and wait for its `serving` line.
+4. Remove the device again and rescan its bridge once:
+   `echo 1 > /sys/bus/pci/devices/<bridge>/rescan`. Never the global rescan.
+
+Find the device by PCI address and model (`FPGA NVMe USB`). The `nvmeN`
+index changes between boots.
+
+### Counters and fault record
+
+`sudo software/nvme_fpga_stat.py` reads vendor log page 0xC0 through the
+bound nvme driver: cycles per phase of the read path, the settings, and the
+first failed round in words (which step, why, which command, what the engine
+was waiting for). It also sets the three knobs: `--delay` (cycles from a
+completion to its MSI, default 2000), `--chunk` (2048 or 4096 bytes per USB
+read, default 4096) and `--batch` (commands per round, 1 to 8, default 8).
+
+The server prints `odd burst` or `odd stray` with the raw words when a
+header burst does not add up, and its recent transfers on SIGUSR1.
+
+### Results (2026-11-30)
+
+Squirrel (XC7A35T) in a Linux 6.8 host, Gen2 x1, FT601 on a USB3 port of the
+same host, 1152 MiB image, `intel_iommu=off`. Server in Python over libusb.
+
+Builds, all with the PHY fix below:
+
+| Build | LUTs | FFs | BRAM tiles | Firmware | Setup slack | Hold slack |
+|---|---:|---:|---:|---:|---:|---:|
+| `minimal`, spin waits (default) | 5811 (27.9%) | 4561 | 44.5 | 7168 B | 0.389 ns | 0.023 ns |
+| `lite`, spin waits | 6329 (30.4%) | 4822 | 45.5 | 7176 B | 0.452 ns | 0.009 ns |
+| `lite`, timer waits | 6329 (30.4%) | 4822 | 45.5 | 7440 B | 0.448 ns | 0.009 ns |
+
+`minimal` with timer waits elaborates and has not been built.
+
+Speed of `lite` with timer waits, default knobs:
+
+| Measurement | Result |
+|---|---|
+| `dd` direct, bs=1M, 256 MiB | 147–154 MB/s |
+| Four `dd` direct in parallel | 152 MB/s in total |
+| Buffered, read-ahead 128 KiB / 1024 KiB | 133 / 149 MB/s |
+| `dd` direct, bs=4k / bs=32k | 18–19 / 71–85 MB/s |
+| QD1 latency, median, 4 KiB / 32 KiB / 128 KiB | 370 / 517 / 1040 µs |
+| Random compared reads from Python, 1 / 8 / 32 threads | 50 / 117 / 92 MB/s |
+
+The whole device reads back equal to the image (SHA-256). The random-read
+figures are limited by the Python test at 32 threads.
+
+`minimal` measured 147–149 MB/s on the same `dd`, before the fixes of this
+date. Firmware spends about 58 µs per 32 KiB command on `lite` and 84 µs on
+`minimal`, but the round is dominated by the USB round trip, so the faster
+core shows up as a few MB/s.
+
+Knobs, `dd` direct bs=1M over 256 MiB, MB/s:
+
+| Chunk | Batch 1 | Batch 2 | Batch 4 | Batch 8 |
+|---|---:|---:|---:|---:|
+| 2048 | 98 | 117–121 | 119–124 | 117–118 |
+| 4096 | 102–103 | 122–125 | 146–154 | 147 |
+
+The MSI delay does not change sequential speed between 0 and 8000 cycles.
+At 8000 the 4 KiB rate drops from 19 to 11 MB/s.
+
+The defaults sit on a plateau near 150 MB/s. The 50 MB/s target is met, the
+200 MB/s one is not, and the knobs will not get there. What is left:
+
+- After the last header word the PHY stays in its write state for up to
+  100 µs before it can read the reply.
+- One END per round in place of one per command, 16 commands per round with
+  128 slots.
+- Staging the next round while the payload of this one is written. Blocked
+  on the overlap corruption under Known limitations.
+
+### The lost header word
+
+Reads were failing about once in 600,000 rounds: one reply never came, the
+engine timed out, and before the recovery fixes every read after that
+failed too. The server log showed the cause. An END header arrived without
+its last word, so the server took the next burst's magic for it and skipped
+that burst's first READ. Another burst arrived without its first word.
+
+`FT601Sync` puts a word on the pins two clock edges before the chip samples
+it. When TXE# rose right behind a word, the PHY resent it only if another
+word was already queued. The last word of a burst, with the FIFO empty
+behind it, was lost. `test/test_ft601_phy.py` reproduces it with a model of
+the chip, and also a word sent twice.
+
+The PHY now resends whenever a word went out in the cycle before TXE# rose.
+Compared random reads at 1, 8 and 32 threads, 120 runs on the old PHY and
+180 on the fixed one. Rounds and commands count everything since boot:
+
+| Image | Rounds | Commands | Engine timeouts | Odd bursts at the server | Wrong data | Failed reads |
+|---|---:|---:|---:|---:|---:|---:|
+| Recovery fixes, old PHY | 3.19 M | 9.36 M | 5 | 2 | 0 | 0 |
+| Recovery fixes, fixed PHY | 4.37 M | 13.97 M | 0 | 0 | 0 | 0 |
+
+The server only checked for odd bursts during the last 72 runs on the old
+PHY. Three of the five timeouts fell in that time.
+
+`gateware/ft601.py` is shared, so the pcileech designs get the same fix with
+their next build. They have not been rebuilt or retested with it.
