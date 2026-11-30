@@ -18,13 +18,18 @@ Wire format, both directions, little-endian uint32 words. A message is a
     2 READ   FPGA → host   a = LBA,         b = block count (1..8)
     3 DATA   host → FPGA   a = LBA,         b = block count, then the bytes
     4 ERROR  host → FPGA   a = LBA,         b = reason
+    5 END    FPGA → host   a = how many READs were in this burst, b = 0
 
-One READ is outstanding at a time. HELLO is sent at start and again after a
-long quiet stretch, so a reboot of the bitstream is picked up without
-restarting this process. It is not resent on every idle poll: the FPGA only
-drains the OUT fifo from its main loop, and a HELLO per second fills that
-fifo while an admin command is in progress. A failed USB write is retried;
-it does not kill the process, or the probe sits out the admin timeout.
+One NVMe command is a burst of READ headers followed by END. The server
+reads that whole burst, then writes every DATA reply in one transfer so
+the payload pipe does not turn around between chunks. If a second burst
+has already arrived, its replies go out in the same transfer. HELLO is
+sent at start and again after 20 s of silence, so a reboot of the
+bitstream is picked up without restarting this process. It is not resent
+on every idle poll: the FPGA only drains the OUT fifo from its main loop,
+and the firmware prints a line on the UART for every HELLO it sees.
+A failed USB write is retried; it does not kill the process, or the probe
+sits out the admin timeout.
 
 libftd3xx is used when it loads. Otherwise the server talks to the FT601
 directly with libusb: interface 1, bulk OUT 0x02 and bulk IN 0x82.
@@ -34,6 +39,7 @@ Usage:
 """
 
 import argparse
+import array
 import ctypes
 import struct
 import sys
@@ -44,9 +50,23 @@ OP_HELLO = 1
 OP_READ = 2
 OP_DATA = 3
 OP_ERROR = 4
+OP_END = 5
 BLOCK = 512
 MAX_BLOCKS = 8
 HEADER = struct.Struct("<IIII")
+# The same four words in the byte order the FT601 OUT pipe wants.
+WIRE_HEADER = struct.Struct(">IIII")
+# The gateware pads an idle IN stream with this word. It is inserted on the
+# pins, after the CPU-link byte swap, so either order can show up.
+_PAD_A = 0x66665555
+_PAD_B = 0x55556666
+# One burst is at most 32 READs of 8 blocks. The reply buffer holds four.
+BURST_BYTES = 32 * (HEADER.size + MAX_BLOCKS * BLOCK)
+OUT_BYTES = 4 * BURST_BYTES
+HELLO_PERIOD = 20.0      # seconds of silence before HELLO is repeated
+STALE_BURST = 1.0        # seconds before a burst with no END is given up
+STATS_IDLE = 0.5         # seconds of silence that end a run of writes
+STATS_MIN_WRITES = 16    # shorter runs are not worth a log line
 
 
 def _on_wire(blob):
@@ -68,23 +88,32 @@ PIPE_IN = 0x82
 FT_OPEN_BY_INDEX = 0x10
 
 
+def swap_words(blob):
+    """Byte-swap every 32-bit word. The result is what _on_wire used to build per batch."""
+    words = array.array("I")
+    words.frombytes(blob)
+    words.byteswap()
+    return words.tobytes()
+
+
 def load_image(path):
-    """Read a disk image and pad it up to a whole number of 512-byte blocks."""
+    """Read a disk image and keep it in wire order.
+
+    The file is padded to a whole number of 512-byte blocks, then every word
+    is swapped once. A DATA reply is that slice plus a 16-byte header, with
+    no further walk of the sector bytes.
+    """
     with open(path, "rb") as f:
         data = f.read()
     if len(data) % BLOCK:
         data += bytes(BLOCK - (len(data) % BLOCK))
     if not data:
         raise SystemExit(f"{path} is empty")
-    return data
+    return swap_words(data)
 
 
 def pack_hello(nblocks):
     return HEADER.pack(MAGIC, OP_HELLO, nblocks, BLOCK)
-
-
-def pack_error(lba, code):
-    return HEADER.pack(MAGIC, OP_ERROR, lba, code)
 
 
 def pack_data(image, lba, nblocks):
@@ -105,6 +134,64 @@ def parse_header(blob):
     if magic != MAGIC:
         raise ValueError(f"bad magic 0x{magic:08x}")
     return op, a, b
+
+
+def wire_to_words(raw):
+    """Logical words of an IN transfer, with the idle filler removed."""
+    words = array.array("I")
+    words.frombytes(raw)
+    words.byteswap()
+    return [w for w in words if w != _PAD_A and w != _PAD_B]
+
+
+def take_burst(words):
+    """Pop one burst of READ headers, up to its END, off the front of `words`.
+
+    Returns the (lba, count) pairs, or None if END has not arrived yet. In
+    that case only words that cannot belong to a header are dropped.
+    """
+    reads = []
+    in_burst = False
+    i = 0
+    n = len(words)
+    while i + 4 <= n:
+        if words[i] != MAGIC:
+            i += 1
+            continue
+        in_burst = True
+        op = words[i + 1]
+        if op == OP_READ:
+            reads.append((words[i + 2], words[i + 3]))
+        elif op == OP_END:
+            del words[:i + 4]
+            return reads
+        i += 4
+    if not in_burst:
+        # No header has started. Keep a possible partial header at the tail.
+        del words[:i]
+    return None
+
+
+def pack_replies(out, n, image, reads):
+    """Write the wire-order reply to each read into `out` at offset `n`.
+
+    `image` is already in wire order, so a DATA reply is a 16-byte header
+    and a straight copy of the sectors. Returns the new offset.
+    """
+    size = len(image)
+    for lba, count in reads:
+        start = lba * BLOCK
+        nbytes = count * BLOCK
+        if count < 1 or count > MAX_BLOCKS or start + nbytes > size:
+            print(f"read rejected lba={lba} n={count}", flush=True)
+            WIRE_HEADER.pack_into(out, n, MAGIC, OP_ERROR, lba, 1)
+            n += HEADER.size
+            continue
+        WIRE_HEADER.pack_into(out, n, MAGIC, OP_DATA, lba, count)
+        n += HEADER.size
+        out[n:n + nbytes] = image[start:start + nbytes]
+        n += nbytes
+    return n
 
 
 class _Ft601:
@@ -143,22 +230,25 @@ class _Ft601:
             return b""
         return bytes(buf[:got.value]) if name == "FT_ReadPipe" else got.value
 
-    def write(self, data):
-        data = _on_wire(data)
-        buf = ctypes.create_string_buffer(len(data))
-        ctypes.memmove(buf, data, len(data))
-        n = self._xfer("FT_WritePipe", PIPE_OUT, buf)
-        if n != len(data):
-            print(f"FT_WritePipe wrote {n} of {len(data)}", flush=True)
+    TIMEOUT_MS = 1000
+
+    def write(self, data, n=None):
+        # `data` is already wire order. HELLO and ERROR are swapped by the
+        # caller; sector bytes were swapped once when the image was loaded.
+        if n is None:
+            n = len(data)
+        buf = ctypes.create_string_buffer(bytes(data[:n]), n)
+        sent = self._xfer("FT_WritePipe", PIPE_OUT, buf)
+        if sent != n:
+            print(f"FT_WritePipe wrote {sent} of {n}", flush=True)
             return False
         return True
 
-    def read(self, n):
-        buf = ctypes.create_string_buffer(n)
+    def read_words(self, timeout):
+        """One IN transfer as logical words. Empty if the pipe is quiet."""
+        buf = ctypes.create_string_buffer(16384)
         got = self._xfer("FT_ReadPipe", PIPE_IN, buf)
-        if len(got) % 4:
-            return b""
-        return _on_wire(got)
+        return wire_to_words(got[:len(got) - (len(got) % 4)])
 
     def close(self):
         self.lib.FT_Close.argtypes = [ctypes.c_void_p]
@@ -184,10 +274,7 @@ class _LibusbFt601:
     TIMEOUT_MS = 1000
     ERROR_TIMEOUT = -7
     SESSION_LEN = 1024 * 128
-    # The FT601 gateware pads an idle IN stream with this word. It is inserted
-    # on the pins, after the CPU-link byte swap, so it shows up as 0x55556666
-    # once the data pipe has been swapped back to logical order.
-    _PAD = {0x66665555, 0x55556666}
+    _SESSION = struct.Struct("<IBBBBIII")
 
     def __init__(self):
         self.lib = ctypes.CDLL("libusb-1.0.so.0")
@@ -202,7 +289,10 @@ class _LibusbFt601:
             self.lib.libusb_exit(self.ctx)
             raise SystemExit("FT601 (0403:601f) not found")
         self._idx = 0
-        self._pending = b""
+        # Reused for every transfer. Allocating 16 KiB per poll was a visible
+        # part of the gap between two replies.
+        self._in = ctypes.create_string_buffer(16384)
+        self._cmd = ctypes.create_string_buffer(self._SESSION.size)
         for iface in (self.IFACE_CMD, self.IFACE_DATA):
             if self.lib.libusb_kernel_driver_active(self.handle, iface) == 1:
                 self.lib.libusb_detach_kernel_driver(self.handle, iface)
@@ -246,12 +336,10 @@ class _LibusbFt601:
     def _session(self, cmd, length):
         """Session command on endpoint 0x01. cmd 1 arms IN, cmd 0 aborts it."""
         self._idx = (self._idx + 1) & 0xFFFFFFFF
-        blob = struct.pack("<IBBBBIII", self._idx, self.EP_IN, cmd, 0, 0,
-                           length, 0, 0)
-        buf = ctypes.create_string_buffer(len(blob))
-        ctypes.memmove(buf, blob, len(blob))
-        rc, n = self._bulk(self.EP_CMD, buf, len(blob))
-        if rc or n != len(blob):
+        self._SESSION.pack_into(self._cmd, 0, self._idx, self.EP_IN, cmd, 0, 0,
+                                length, 0, 0)
+        rc, n = self._bulk(self.EP_CMD, self._cmd, self._SESSION.size)
+        if rc or n != self._SESSION.size:
             print(f"ft601 session cmd={cmd} failed rc={rc} n={n}", flush=True)
             return False
         return True
@@ -264,54 +352,46 @@ class _LibusbFt601:
         """Drop an IN session so a following OUT is not stuck behind it."""
         self._session(0, 0)
 
-    def _fill(self, timeout):
+    def read_words(self, timeout):
+        """One IN transfer as logical words. Empty on timeout or filler only.
+
+        The session has to be armed again for every transfer: the chip ends
+        it on the first short packet.
+        """
         if not self._arm_in():
-            return False
-        buf = ctypes.create_string_buffer(16384)
-        rc, got = self._bulk(self.EP_IN, buf, len(buf), timeout)
+            return []
+        rc, got = self._bulk(self.EP_IN, self._in, len(self._in), timeout)
         if rc == self.ERROR_TIMEOUT or got < 4:
-            return False
-        data = _on_wire(buf.raw[:got - (got % 4)])
-        kept = bytearray()
-        for i in range(0, len(data), 4):
-            word = int.from_bytes(data[i:i + 4], "little")
-            if word not in self._PAD:
-                kept += data[i:i + 4]
-        self._pending += bytes(kept)
-        return bool(kept)
+            return []
+        return wire_to_words(ctypes.string_at(self._in, got - (got % 4)))
 
     def _discard_stale(self):
         """Drop READ requests left in the chip from a previous server."""
-        self._pending = b""
-        while self._fill(50):
-            self._pending = b""
+        while self.read_words(50):
+            pass
 
-    def write(self, data):
-        """Write the whole buffer. Retry a timeout; do not exit the process.
+    def write(self, data, n=None):
+        """Write the first `n` bytes. Retry a timeout; do not exit the process.
 
         The FPGA drains OUT only between commands. A single timed-out write
         used to kill the server and leave that command waiting out the
         kernel's admin timeout.
         """
-        data = _on_wire(data)
-        buf = ctypes.create_string_buffer(len(data))
-        ctypes.memmove(buf, data, len(data))
+        if n is None:
+            n = len(data)
+        if isinstance(data, bytearray):
+            # Send straight out of the caller's buffer.
+            buf = (ctypes.c_char * len(data)).from_buffer(data)
+        else:
+            buf = ctypes.create_string_buffer(data, len(data))
         for attempt in range(4):
-            rc, n = self._bulk(self.EP_OUT, buf, len(data), 5000)
-            if not rc and n == len(data):
+            rc, sent = self._bulk(self.EP_OUT, buf, n, 5000)
+            if not rc and sent == n:
                 return True
-            print(f"usb write rc={rc} n={n}/{len(data)} attempt={attempt}",
+            print(f"usb write rc={rc} n={sent}/{n} attempt={attempt}",
                   flush=True)
             self._abort_in()
         return False
-
-    def read(self, n):
-        while len(self._pending) < n:
-            if not self._fill(self.TIMEOUT_MS):
-                return b""
-        out = self._pending[:n]
-        self._pending = self._pending[n:]
-        return out
 
     def close(self):
         for iface in (self.IFACE_DATA, self.IFACE_CMD):
@@ -320,68 +400,68 @@ class _LibusbFt601:
         self.lib.libusb_exit(self.ctx)
 
 
-def _read_exact(dev, n):
-    blob = b""
-    while len(blob) < n:
-        chunk = dev.read(n - len(blob))
-        if not chunk:
-            return None
-        blob += chunk
-    return blob
-
-
-def _word(dev):
-    blob = _read_exact(dev, 4)
-    if blob is None:
-        return None
-    return int.from_bytes(blob, "little")
-
-
 def serve(dev, image):
     nblocks = len(image) // BLOCK
-    while not dev.write(pack_hello(nblocks)):
+    hello = swap_words(pack_hello(nblocks))
+    while not dev.write(hello):
         time.sleep(0.2)
     print(f"serving {nblocks} blocks ({len(image)} bytes)", flush=True)
-    # The FPGA may send up to four READ headers before any reply. Answer
-    # them in the order they arrive; the engine matches DATA to that order.
-    # A dropped word used to shift every later header (the opcode showed up
-    # where the magic should be) and the rest of the read failed. Scan for
-    # the magic instead of assuming each 16-byte chunk is aligned.
-    # _word waits TIMEOUT_MS, so `idle` reaches 20 after about 20 s of silence.
-    idle = 0
-    skipped = 0
+    view = memoryview(image)
+    out = bytearray(OUT_BYTES)
+    words = []
+    last_data = last_hello = time.monotonic()
+    # Totals for the current run of back-to-back writes, printed when it ends.
+    writes = bursts = sent = 0
+    write_s = gap_s = 0.0
+    last_write = None
     while True:
-        word = _word(dev)
-        if word is None:
-            idle += 1
-            if idle >= 20:
-                dev.write(pack_hello(nblocks))
-                idle = 0
+        # Every burst that has fully arrived is answered in one transfer.
+        n = 0
+        k = 0
+        while n + BURST_BYTES <= len(out):
+            reads = take_burst(words)
+            if reads is None:
+                break
+            n = pack_replies(out, n, view, reads)
+            k += 1
+        if n == 0:
+            new = dev.read_words(dev.TIMEOUT_MS)
+            now = time.monotonic()
+            if new:
+                words.extend(new)
+                last_data = now
+                continue
+            # The idle stream is filler, so a quiet pipe still returns here
+            # many times a millisecond. Everything below goes by the clock.
+            if words and now - last_data > STALE_BURST:
+                print(f"burst dropped, {len(words)} words and no END", flush=True)
+                del words[:]
+            if now - max(last_data, last_hello) > HELLO_PERIOD:
+                dev.write(hello)
+                last_hello = now
+            if writes and now - last_data > STATS_IDLE:
+                if writes >= STATS_MIN_WRITES:
+                    print(f"run writes={writes} bursts={bursts} bytes={sent} "
+                          f"write_ms={write_s * 1000 / writes:.3f} "
+                          f"gap_ms={gap_s * 1000 / max(writes - 1, 1):.3f}",
+                          flush=True)
+                writes = bursts = sent = 0
+                write_s = gap_s = 0.0
+                last_write = None
             continue
-        idle = 0
-        if word != MAGIC:
-            skipped += 1
+        t0 = time.perf_counter()
+        if not dev.write(out, n):
+            print(f"data write failed, {k} bursts", flush=True)
+            last_write = None
             continue
-        op = _word(dev)
-        lba = _word(dev)
-        count = _word(dev)
-        if None in (op, lba, count):
-            continue
-        if skipped:
-            print(f"resynced after {skipped} non-magic words", flush=True)
-            skipped = 0
-        if op != OP_READ:
-            print(f"ignoring opcode {op}", flush=True)
-            continue
-        payload = pack_data(image, lba, count)
-        if payload is None:
-            if not dev.write(pack_error(lba, 1)):
-                print(f"error reply failed lba={lba} n={count}", flush=True)
-            else:
-                print(f"read rejected lba={lba} n={count}", flush=True)
-            continue
-        if not dev.write(payload):
-            print(f"data write failed lba={lba} n={count}", flush=True)
+        t1 = time.perf_counter()
+        if last_write is not None:
+            gap_s += t0 - last_write
+        last_write = t1
+        write_s += t1 - t0
+        writes += 1
+        bursts += k
+        sent += n
 
 
 def main():

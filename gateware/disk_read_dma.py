@@ -1,11 +1,11 @@
 #
 # Disk read path for the FT601-backed NVMe endpoint.
 #
-# Firmware queues up to four page chunks. The engine keeps that many USB
-# reads outstanding and streams each reply out as posted Memory Writes.
+# Firmware queues every chunk of one NVMe command, then flushes. The engine
+# sends a READ header per chunk and one END header, and only then accepts
+# the payloads. One turnaround per command instead of one per chunk.
 # Payload is not staged in a second BRAM: a small FIFO crosses from the
-# USB receive FSM to the PCIe writer, which is the double buffer. Four
-# outstanding requests is the same depth the crossbar already allows.
+# USB receive FSM to the PCIe writer.
 #
 # PCIe writes are 128-byte TLPs (32 dwords), split so a TLP never crosses
 # a 4 KiB boundary and so the dword count is even, except a one-dword tail.
@@ -30,9 +30,13 @@ from litex.soc.interconnect.csr import *
 FT_MAGIC = 0x314D564E
 FT_OP_READ = 2
 FT_OP_DATA = 3
+FT_OP_END = 5
 # Filler inserted on the IN pins, after the link's byte swap.
 FT_PAD = 0x55556666
-SLOTS = 4
+# One 32 KiB command is sixteen 2 KiB chunks, or a few more when the first
+# page is short. The queue holds a whole command so the headers can leave
+# before any payload comes back.
+SLOTS = 32
 MAX_BLOCKS = 8
 WORDS_PER_BLOCK = 128
 MAX_TLP_DWORDS = 32
@@ -46,7 +50,9 @@ class DiskReadDMA(Module, AutoCSR):
       * ``addr_lo`` / ``addr_hi`` : host byte address (dword aligned).
       * ``lba``                    : first logical block.
       * ``nblocks``                : 1..8 blocks of 512 bytes.
-      * ``push``                   : enqueue. Ignored while four chunks are queued.
+      * ``push``                   : enqueue. Ignored while the queue is full or a
+                                   batch is already on the wire.
+      * ``flush``                  : send every queued header, then END.
       * ``cancel``                 : drop the queue and return to idle.
       * ``status``                 : busy, done, error, and free slot count.
     """
@@ -60,12 +66,17 @@ class DiskReadDMA(Module, AutoCSR):
         self.lba      = CSRStorage(32)
         self.nblocks  = CSRStorage(8)
         self.push     = CSRStorage(1)
+        self.flush    = CSRStorage(1)
         self.cancel   = CSRStorage(1)
         self.status   = CSRStatus(fields=[
             CSRField("busy",  size=1, description="A queued chunk has not finished."),
             CSRField("done",  size=1, description="Idle after a transfer that did not fail."),
             CSRField("error", size=1, description="The last attempt failed."),
-            CSRField("slots", size=3, description="How many chunks can still be pushed."),
+            CSRField("slots", size=6, description="How many chunks can still be pushed."),
+            # Bit 9. Push and flush are ignored while a header burst is on the
+            # wire. Firmware prefetches the next command once this is set,
+            # which is as soon as END has left and before the payload returns.
+            CSRField("accept", size=1, description="A push or flush will be accepted."),
         ])
         self.requester_id = Signal(16)
 
@@ -91,28 +102,35 @@ class DiskReadDMA(Module, AutoCSR):
         inflight = Signal(max=SLOTS + 1)
 
         push_fire = Signal()
+        flush_fire = Signal()
         tx_done   = Signal()
+        end_done  = Signal()
         rx_done   = Signal()
         retire    = Signal()
         bad       = Signal()
         abort     = Signal()
         error     = Signal()
         done      = Signal()
+        batch     = Signal()
+        batch_len = Signal(max=SLOTS + 1)
 
         # `bad` is raised by the receive FSM. Register it before it feeds back
         # into that FSM, or the cancel path is a combinatorial loop.
         self.sync += abort.eq((self.cancel.re & self.cancel.storage) | bad)
 
         self.comb += [
-            push_fire.eq(self.push.re & self.push.storage & ~abort &
+            push_fire.eq(self.push.re & self.push.storage & ~abort & ~batch &
                          (count < SLOTS) &
                          (self.nblocks.storage != 0) &
                          (self.nblocks.storage <= MAX_BLOCKS)),
+            flush_fire.eq(self.flush.re & self.flush.storage & ~abort &
+                          ~batch & (pending_issue != 0)),
             self.active.eq(count != 0),
             self.status.fields.busy.eq(self.active),
             self.status.fields.done.eq(done),
             self.status.fields.error.eq(error),
             self.status.fields.slots.eq(SLOTS - count),
+            self.status.fields.accept.eq(~batch),
         ]
 
         self.sync += [
@@ -124,12 +142,20 @@ class DiskReadDMA(Module, AutoCSR):
                 iptr.eq(0),
                 rxptr.eq(0),
                 rptr.eq(0),
+                batch.eq(0),
                 error.eq(1),
                 done.eq(0),
             ).Else(
                 count.eq(count + push_fire - retire),
                 pending_issue.eq(pending_issue + push_fire - tx_done),
                 inflight.eq(inflight + tx_done - rx_done),
+                If(flush_fire,
+                    batch.eq(1),
+                    batch_len.eq(pending_issue),
+                ),
+                If(end_done,
+                    batch.eq(0),
+                ),
                 If(push_fire,
                     wptr.eq(wptr + 1),
                     error.eq(0),
@@ -165,13 +191,15 @@ class DiskReadDMA(Module, AutoCSR):
         tx.act("IDLE",
             If(abort,
                 NextState("IDLE"),
-            # Two headers is the most the FT601 bus can have in flight. The
-            # host writes each payload before it reads the next header, and
-            # a longer run of headers keeps the bus in write until that
-            # payload times out.
-            ).Elif((pending_issue != 0) & (inflight < 2),
+            # The whole command's headers leave before any payload. END tells
+            # the host the burst is finished so it can turn the bus around
+            # and write every reply back to back.
+            ).Elif(batch & (pending_issue != 0),
                 NextValue(tx_word, 0),
                 NextState("SEND"),
+            ).Elif(batch,
+                NextValue(tx_word, 0),
+                NextState("END"),
             )
         )
         tx.act("SEND",
@@ -187,6 +215,25 @@ class DiskReadDMA(Module, AutoCSR):
             ).Elif(self.usb_tx_ready,
                 If(tx_word == 3,
                     tx_done.eq(1),
+                    NextState("IDLE"),
+                ).Else(
+                    NextValue(tx_word, tx_word + 1),
+                ),
+            )
+        )
+        tx.act("END",
+            self.usb_tx_valid.eq(1),
+            Case(tx_word, {
+                0: self.usb_tx_data.eq(FT_MAGIC),
+                1: self.usb_tx_data.eq(FT_OP_END),
+                2: self.usb_tx_data.eq(batch_len),
+                3: self.usb_tx_data.eq(0),
+            }),
+            If(abort,
+                NextState("IDLE"),
+            ).Elif(self.usb_tx_ready,
+                If(tx_word == 3,
+                    end_done.eq(1),
                     NextState("IDLE"),
                 ).Else(
                     NextValue(tx_word, tx_word + 1),
@@ -312,6 +359,8 @@ class DiskReadDMA(Module, AutoCSR):
         n_tlp      = Signal(6)
         lo         = Signal(32)
         hi         = Signal(32)
+        next_lo    = Signal(32)
+        next_v     = Signal()
         beat       = Signal(5)
         beats      = Signal(5)
         single     = Signal()
@@ -380,16 +429,26 @@ class DiskReadDMA(Module, AutoCSR):
                 NextState("FIRE"),
             )
         )
+        # While a beat is offered, the low dword of the next beat of the same
+        # TLP is taken from the FIFO. A beat then costs two cycles instead of
+        # three. Nothing is taken ahead across a TLP boundary, so `next_v` is
+        # only ever set inside FIRE and the word it holds is always used.
+        last_beat = Signal()
+        take_next = Signal()
+        self.comb += last_beat.eq(single | (beat == (beats - 1)))
         pcie.act("FIRE",
             port.source.valid.eq(1),
             port.source.len.eq(Mux(single, 1, n_tlp)),
             port.source.first.eq(beat == 0),
-            port.source.last.eq(Mux(single, 1, beat == (beats - 1))),
+            port.source.last.eq(last_beat),
             port.source.dat.eq(Mux(single, lo, Cat(lo, hi))),
+            take_next.eq(~last_beat & ~next_v & ~abort),
+            fifo.source.ready.eq(take_next),
             If(abort,
+                NextValue(next_v, 0),
                 NextState("IDLE"),
             ).Elif(port.source.ready,
-                If(single | (beat == (beats - 1)),
+                If(last_beat,
                     NextValue(addr, addr + (n_tlp << 2)),
                     NextValue(words_left, words_left - n_tlp),
                     If(words_left == n_tlp,
@@ -400,8 +459,20 @@ class DiskReadDMA(Module, AutoCSR):
                     ),
                 ).Else(
                     NextValue(beat, beat + 1),
-                    NextState("TAKE0"),
+                    If(next_v,
+                        NextValue(lo, next_lo),
+                        NextValue(next_v, 0),
+                        NextState("TAKE1"),
+                    ).Elif(fifo.source.valid,
+                        NextValue(lo, fifo.source.data),
+                        NextState("TAKE1"),
+                    ).Else(
+                        NextState("TAKE0"),
+                    ),
                 ),
+            ).Elif(take_next & fifo.source.valid,
+                NextValue(next_lo, fifo.source.data),
+                NextValue(next_v, 1),
             )
         )
 

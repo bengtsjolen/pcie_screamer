@@ -125,6 +125,27 @@ static void put_hex(uint32_t value, int digits)
 #define DMA_DONE    (1u << 1)
 #define DMA_ERROR   (1u << 2)
 
+#ifdef DISK_BACKEND_FT601
+#define DISK_DMA_BUSY   (1u << 0)
+#define DISK_DMA_ERROR  (1u << 2)
+/* status.accept is bit 9: push/flush are ignored until the header burst ends. */
+#define DISK_DMA_ACCEPT (1u << 9)
+#endif
+
+/* The disk writer and the host DMA engine are separate crossbar masters. The
+ * one image that fetched a PRP list while the writer still had payload
+ * queued corrupted host memory, and the cause is not known. A transfer asked
+ * for in that state is refused, so a mistake in the sequencing becomes a
+ * failed command and not a stray write. */
+static int host_dma_blocked(void)
+{
+#ifdef DISK_BACKEND_FT601
+	return (disk_dma_status_read() & DISK_DMA_BUSY) != 0;
+#else
+	return 0;
+#endif
+}
+
 /* Host asked us to stop: CC.EN cleared, or shutdown notification set. */
 static int ctrl_stopping(void)
 {
@@ -183,7 +204,7 @@ static int host_read(uint64_t addr, uint32_t *dst, unsigned ndw)
 
 	/* Master requests issued with Bus Master Enable clear are dropped by
 	 * the hard IP and never completed. Wait until the host sets it. */
-	if (!pcie_phy_bus_master_enable_read())
+	if (!pcie_phy_bus_master_enable_read() || host_dma_blocked())
 		return -1;
 	host_dma_addr_lo_write((uint32_t)addr);
 	host_dma_addr_hi_write((uint32_t)(addr >> 32));
@@ -200,19 +221,12 @@ static int host_read(uint64_t addr, uint32_t *dst, unsigned ndw)
 	return 0;
 }
 
-static uint64_t host_read_u64(uint64_t addr)
-{
-	uint32_t w[2] = {0, 0};
-	host_read(addr, w, 2);
-	return (uint64_t)w[0] | ((uint64_t)w[1] << 32);
-}
-
 /* Write `ndw` DWORDs from `src` to host memory at `addr`. */
 static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 {
 	unsigned i;
 
-	if (!pcie_phy_bus_master_enable_read())
+	if (!pcie_phy_bus_master_enable_read() || host_dma_blocked())
 		return -1;
 	host_dma_buf_index_write(0);
 	for (i = 0; i < ndw; i++)
@@ -298,13 +312,28 @@ static void ft_poll(void)
 	}
 }
 
-/* Page chunks gathered by serve_read, then handed to the disk DMA. The PRP
- * walk uses the slow host DMA, so it has to finish before any chunk is pushed:
- * the two engines must not both own a transfer. */
-#define FT_MAX_CHUNKS 32
-/* 4 KiB in one USB read came back with the last dwords slipped. 2 KiB reads
- * compare equal to the image, so a page is two of those. */
-#define FT_CHUNK_BYTES 2048
+/* Page chunks gathered by serve_read, then handed to the disk DMA.
+ * serve_read and the CQE write both use the host DMA engine, and neither may
+ * run while a disk write is queued (see host_dma_blocked). Stage every
+ * command that will be committed, then push. Push itself is CSRs only, so
+ * the later commands' headers can go out while the first payload is still
+ * on the PCIe link. */
+#define FT_BATCH_MAX 4
+/* A 32 KiB command that starts inside a page touches nine pages, and with
+ * 2 KiB chunks its first and last page can each be two pieces. The list has
+ * room for a full batch of those. It used to hold 32, so the second of two
+ * such commands was failed for lack of room. The engine itself holds 32:
+ * a push beyond that waits until earlier chunks have retired. */
+#define FT_CMD_CHUNKS 18
+#define FT_MAX_CHUNKS (FT_BATCH_MAX * FT_CMD_CHUNKS)
+/* Bytes per USB read (CHUNK_FID). A whole page per read lost its last dwords
+ * when the CPU moved the words, which is why 2 KiB can still be selected.
+ * Through the DMA engine a whole device read at 4 KiB matches the image. */
+static unsigned ft_chunk_bytes = 4096;
+/* How many commands are staged before the first is pushed (BATCH_FID). Four
+ * commands of whole pages are 32 chunks, exactly what the engine holds, so
+ * every header burst leaves before the first payload comes back. */
+static int ft_batch = FT_BATCH_MAX;
 static struct {
 	uint64_t addr;
 	uint32_t lba;
@@ -312,12 +341,10 @@ static struct {
 } ft_q[FT_MAX_CHUNKS];
 static int ft_qn;
 
-#define DISK_DMA_BUSY  (1u << 0)
-#define DISK_DMA_ERROR (1u << 2)
-
 static int disk_slots(void)
 {
-	return (disk_dma_status_read() >> 3) & 7;
+	/* status.slots is 6 bits at [8:3]. A full queue of 32 must not read as 0. */
+	return (disk_dma_status_read() >> 3) & 0x3f;
 }
 
 static int disk_dma_push(uint64_t addr, uint32_t lba, uint32_t nblocks)
@@ -359,6 +386,41 @@ static int disk_dma_wait(void)
 	return 0;
 }
 
+/* Header burst finished. Polling this does not touch the host DMA engine. */
+static int disk_dma_wait_accept(void)
+{
+	unsigned spins = 0;
+
+	for (;;) {
+		uint32_t st = disk_dma_status_read();
+		if (st & DISK_DMA_ERROR) {
+			disk_dma_cancel_write(1);
+			return -1;
+		}
+		if (st & DISK_DMA_ACCEPT)
+			return 0;
+		if (ctrl_stopping() || ++spins > 5000000u) {
+			disk_dma_cancel_write(1);
+			return -1;
+		}
+	}
+}
+
+/* CSR writes only. Safe while an earlier payload is still in the PCIe writer. */
+static int commit_chunks(int q0, int qn)
+{
+	int i;
+
+	for (i = 0; i < qn; i++) {
+		if (disk_dma_push(ft_q[q0 + i].addr, ft_q[q0 + i].lba,
+				  ft_q[q0 + i].nblk))
+			return -1;
+	}
+	if (qn > 0)
+		disk_dma_flush_write(1);
+	return 0;
+}
+
 static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
 {
 	if ((disk_off | nbytes) & (BLOCK_SIZE - 1))
@@ -366,7 +428,7 @@ static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
 	if (nbytes == 0 || nbytes > 4096)
 		return -1;
 	while (nbytes) {
-		unsigned n = nbytes > FT_CHUNK_BYTES ? FT_CHUNK_BYTES : nbytes;
+		unsigned n = nbytes > ft_chunk_bytes ? ft_chunk_bytes : nbytes;
 		if (ft_qn >= FT_MAX_CHUNKS)
 			return -1;
 		ft_q[ft_qn].addr = addr;
@@ -430,9 +492,9 @@ static uint32_t sqe[16];               /* current submission entry */
 /* Completion posting.                                                       */
 /* ------------------------------------------------------------------------- */
 
-static int post_cqe(struct nvme_queue *cq, uint16_t head_dbl_off,
-		    uint16_t sqid, uint16_t sqhd, uint16_t cid,
-		    uint32_t result, uint32_t status)
+static int post_cqe_nowait(struct nvme_queue *cq, uint16_t head_dbl_off,
+			 uint16_t sqid, uint16_t sqhd, uint16_t cid,
+			 uint32_t result, uint32_t status)
 {
 	uint32_t cqe[4];
 
@@ -465,18 +527,45 @@ static int post_cqe(struct nvme_queue *cq, uint16_t head_dbl_off,
 		cq->pos = 0;
 		cq->phase ^= 1;
 	}
-
-	/* cfg_interrupt is not ordered with the posted MWr of this CQE. The
-	 * driver polls the CQ on MSI; if the phase bit is not visible yet it
-	 * drops the interrupt and waits for the block-layer timeout. */
-	{
-		unsigned i;
-		for (i = 0; i < 2000; i++)
-			(void)NVME_REG(REG_CSTS);
-	}
-	nvme_irq_send_write(1);
 	return 0;
 }
+
+/* cfg_interrupt is not ordered with the posted MWr of the CQE. The driver
+ * polls the CQ on MSI; if the phase bit is not visible yet it drops the
+ * interrupt and waits for the block-layer timeout. */
+static void cqe_irq(void)
+{
+	unsigned i;
+
+	for (i = 0; i < 2000; i++)
+		(void)NVME_REG(REG_CSTS);
+	nvme_irq_send_write(1);
+}
+
+static int post_cqe(struct nvme_queue *cq, uint16_t head_dbl_off,
+		    uint16_t sqid, uint16_t sqhd, uint16_t cid,
+		    uint32_t result, uint32_t status)
+{
+	if (post_cqe_nowait(cq, head_dbl_off, sqid, sqhd, cid, result, status))
+		return -1;
+	cqe_irq();
+	return 0;
+}
+
+#ifdef DISK_BACKEND_FT601
+/* Same ordering rule as cqe_irq, without the CPU sitting in the wait. That
+ * loop is about 0.45 ms on this core, and it ran once per read. The MSI now
+ * fires from a counter in the gateware while the next command is fetched. */
+static int post_cqe_deferred(struct nvme_queue *cq, uint16_t head_dbl_off,
+			     uint16_t sqid, uint16_t sqhd, uint16_t cid,
+			     uint32_t result, uint32_t status)
+{
+	if (post_cqe_nowait(cq, head_dbl_off, sqid, sqhd, cid, result, status))
+		return -1;
+	nvme_irq_defer_write(1);
+	return 0;
+}
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Identify / log data builders.                                             */
@@ -559,11 +648,142 @@ static void build_namespace_list(void)
 	idbuf[0] = 1;                          /* active NSID 1 */
 }
 
-/* Write 4 KiB (1024 DW) of idbuf to a host buffer described by PRP1. */
-static int write_page_prp1(uint64_t prp1)
+/* Every PRP after the first names a whole page. A zero or unaligned entry
+ * would send data to an address the host never offered, and nothing on this
+ * machine stops that write. Fail the command instead. */
+static int prp_page_ok(uint64_t page)
 {
-	return host_write(prp1, idbuf, 1024);
+	return page != 0 && !(page & (PAGE_SIZE - 1));
 }
+
+/* Write `ndw` DWORDs of idbuf (at most one page) to the buffer the command
+ * describes. PRP1 may start inside a page, and what does not fit goes to
+ * PRP2. This used to write a full page at PRP1 whatever the host asked for,
+ * which runs past the end of a 512-byte log buffer. */
+static uint32_t write_buf_prp(uint64_t prp1, uint64_t prp2, unsigned ndw)
+{
+	unsigned off   = (unsigned)(prp1 & (PAGE_SIZE - 1));
+	unsigned first = (PAGE_SIZE - off) / 4;
+
+	if (prp1 == 0 || (off & 3) || ndw > 1024)
+		return SC_INVALID_FIELD;
+	if (first > ndw)
+		first = ndw;
+	if (host_write(prp1, idbuf, first))
+		return SC_DATA_XFER_ERROR;
+	if (first == ndw)
+		return SC_SUCCESS;
+	if (!prp_page_ok(prp2))
+		return SC_INVALID_FIELD;
+	if (host_write(prp2, idbuf + first, ndw - first))
+		return SC_DATA_XFER_ERROR;
+	return SC_SUCCESS;
+}
+
+#ifdef DISK_BACKEND_FT601
+/* ------------------------------------------------------------------------- */
+/* Read path profile. Vendor log page PROF_LOG_ID returns it, and vendor     */
+/* feature IRQ_DELAY_FID sets the completion-to-MSI delay, so both are       */
+/* reachable with plain admin commands while the driver owns the device.     */
+/* ------------------------------------------------------------------------- */
+
+#define PROF_LOG_ID    0xC0
+#define IRQ_DELAY_FID  0xC0   /* sys clock cycles from a completion to its MSI */
+#define CHUNK_FID      0xC1   /* bytes per USB read: 2048 or 4096 */
+#define BATCH_FID      0xC2   /* commands staged per round: 1..FT_BATCH_MAX */
+#define PROF_MAGIC     0x464f5250u   /* "PROF" */
+
+/* Where a round of the read path spends its time, in sys clock cycles. */
+enum {
+	PROF_SQE,       /* fetch the submission entries */
+	PROF_DECODE,    /* decode, PRP list fetch, chunk list */
+	PROF_COMMIT,    /* push the first command */
+	PROF_COMMIT2,   /* wait for each header burst, push the rest */
+	PROF_PAYLOAD,   /* wait for the writer to drain */
+	PROF_CQE,       /* write the completions */
+	PROF_PHASES
+};
+
+static uint32_t prof_cycles[PROF_PHASES];
+static uint32_t prof_rounds, prof_cmds;
+static uint32_t prof_mark;
+
+/* timer0 free-runs downwards from 0xffffffff and wraps. */
+static uint32_t prof_now(void)
+{
+	timer0_update_value_write(1);
+	return timer0_value_read();
+}
+
+static void prof_start(void)
+{
+	prof_mark = prof_now();
+}
+
+static void prof_add(int phase)
+{
+	uint32_t now = prof_now();
+
+	prof_cycles[phase] += prof_mark - now;
+	prof_mark = now;
+}
+
+static void prof_round(int ncmd)
+{
+	prof_rounds++;
+	prof_cmds += (uint32_t)ncmd;
+}
+
+/* Layout is read by software/nvme_fpga_stat.py. */
+static void build_prof_log(void)
+{
+	int i;
+
+	buf_clear();
+	idbuf[0] = PROF_MAGIC;
+	idbuf[1] = CONFIG_CLOCK_FREQUENCY;
+	idbuf[2] = 0u - prof_now();            /* cycles since boot, wraps */
+	idbuf[3] = nvme_irq_delay_read();
+	idbuf[4] = prof_rounds;
+	idbuf[5] = prof_cmds;
+	for (i = 0; i < PROF_PHASES; i++)
+		idbuf[6 + i] = prof_cycles[i];
+	idbuf[12] = ft_chunk_bytes;
+	idbuf[13] = (uint32_t)ft_batch;
+}
+
+/* Vendor features. Only called between commands, with the writer idle. */
+static uint32_t vendor_set_feature(uint8_t fid, uint32_t value)
+{
+	switch (fid) {
+	case IRQ_DELAY_FID:
+		nvme_irq_delay_write(value & 0xfffff);
+		return SC_SUCCESS;
+	case CHUNK_FID:
+		if (value != 2048 && value != 4096)
+			return SC_INVALID_FIELD;
+		ft_chunk_bytes = value;
+		return SC_SUCCESS;
+	case BATCH_FID:
+		if (value < 1 || value > FT_BATCH_MAX)
+			return SC_INVALID_FIELD;
+		ft_batch = (int)value;
+		return SC_SUCCESS;
+	default:
+		return SC_SUCCESS;
+	}
+}
+
+static uint32_t vendor_get_feature(uint8_t fid)
+{
+	switch (fid) {
+	case IRQ_DELAY_FID: return nvme_irq_delay_read();
+	case CHUNK_FID:     return ft_chunk_bytes;
+	case BATCH_FID:     return (uint32_t)ft_batch;
+	default:            return 0;
+	}
+}
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Admin command processing.                                                 */
@@ -574,6 +794,7 @@ static void process_admin(void)
 	uint8_t  opcode = sqe[0] & 0xff;
 	uint16_t cid    = sqe[0] >> 16;
 	uint64_t prp1   = (uint64_t)sqe[6] | ((uint64_t)sqe[7] << 32);
+	uint64_t prp2   = (uint64_t)sqe[8] | ((uint64_t)sqe[9] << 32);
 	uint32_t cdw10  = sqe[10];
 	uint32_t cdw11  = sqe[11];
 	uint32_t result = 0;
@@ -599,8 +820,8 @@ static void process_admin(void)
 		} else {
 			buf_clear();
 		}
-		if (have_page && write_page_prp1(prp1))
-			status = SC_DATA_XFER_ERROR;
+		if (have_page)
+			status = write_buf_prp(prp1, prp2, 1024);
 		break;
 	}
 	case 0x05: /* Create IO Completion Queue */
@@ -619,17 +840,32 @@ static void process_admin(void)
 	case 0x09: /* Set Features */
 		if ((cdw10 & 0xff) == 0x07)   /* Number of Queues: grant 1 SQ + 1 CQ */
 			result = 0;           /* 0-based -> NSQA=NCQA=0 */
-		(void)cdw11;
+#ifdef DISK_BACKEND_FT601
+		status = vendor_set_feature(cdw10 & 0xff, cdw11);
+#endif
 		break;
 	case 0x0A: /* Get Features */
 		if ((cdw10 & 0xff) == 0x07)
 			result = 0;
+#ifdef DISK_BACKEND_FT601
+		else
+			result = vendor_get_feature(cdw10 & 0xff);
+#endif
 		break;
-	case 0x02: /* Get Log Page -> zeros */
+	case 0x02: { /* Get Log Page -> zeros, except the vendor profile page */
+		/* NUMD is a 0-based dword count split across CDW10 and CDW11.
+		 * Only the first page of a longer request is filled. */
+		uint32_t numd = (cdw10 >> 16) | ((cdw11 & 0xffff) << 16);
+		unsigned ndw = numd >= 1024 ? 1024 : (unsigned)numd + 1;
+
 		buf_clear();
-		if (write_page_prp1(prp1))
-			status = SC_DATA_XFER_ERROR;
+#ifdef DISK_BACKEND_FT601
+		if ((cdw10 & 0xff) == PROF_LOG_ID)
+			build_prof_log();
+#endif
+		status = write_buf_prp(prp1, prp2, ndw);
 		break;
+	}
 	case 0x18: /* Keep Alive */
 		break;
 	case 0x0C: /* Async Event Request: keep outstanding, do not complete */
@@ -651,6 +887,8 @@ static void process_admin(void)
 /* IO command processing (read-only).                                        */
 /* ------------------------------------------------------------------------- */
 
+#define PRP_FETCH 8   /* list entries per host read */
+
 static uint32_t serve_read(uint64_t slba, uint32_t nblocks, uint64_t prp1, uint64_t prp2)
 {
 	uint32_t disk_off = (uint32_t)(slba * BLOCK_SIZE);
@@ -660,6 +898,8 @@ static uint32_t serve_read(uint64_t slba, uint32_t nblocks, uint64_t prp1, uint6
 
 	if (slba + nblocks > namespace_blocks())
 		return SC_LBA_OUT_OF_RANGE;
+	if (prp1 == 0)
+		return SC_INVALID_FIELD;
 
 	/* First chunk via PRP1 (may start at a page offset). */
 	chunk = PAGE_SIZE - offset;
@@ -675,17 +915,39 @@ static uint32_t serve_read(uint64_t slba, uint32_t nblocks, uint64_t prp1, uint6
 
 	if (remaining <= PAGE_SIZE) {
 		/* Exactly one more page: PRP2 is a direct pointer. */
+		if (!prp_page_ok(prp2))
+			return SC_INVALID_FIELD;
 		if (host_write_disk(prp2, disk_off, remaining))
 			return SC_DATA_XFER_ERROR;
 		return SC_SUCCESS;
 	}
 
-	/* More than two pages: PRP2 points to a PRP list (page pointers). */
+	/* More than two pages: PRP2 points to a PRP list (page pointers). The
+	 * entries are fetched several at a time. One host read per entry paid
+	 * the whole CSR setup for each page, and a read that failed used to
+	 * leave a zero behind that was then used as the page address. */
 	{
 		uint64_t list = prp2;
+		uint32_t ent[2 * PRP_FETCH];
+		unsigned have = 0;
+		unsigned idx = 0;
+
 		while (remaining) {
-			uint64_t page = host_read_u64(list);
-			list += 8;
+			uint64_t page;
+
+			if (idx == have) {
+				have = (remaining + PAGE_SIZE - 1) / PAGE_SIZE;
+				if (have > PRP_FETCH)
+					have = PRP_FETCH;
+				if (host_read(list, ent, 2 * have))
+					return SC_DATA_XFER_ERROR;
+				list += 8 * have;
+				idx = 0;
+			}
+			page = (uint64_t)ent[2 * idx] | ((uint64_t)ent[2 * idx + 1] << 32);
+			idx++;
+			if (!prp_page_ok(page))
+				return SC_INVALID_FIELD;
 			chunk = (remaining < PAGE_SIZE) ? remaining : PAGE_SIZE;
 			if (host_write_disk(page, disk_off, chunk))
 				return SC_DATA_XFER_ERROR;
@@ -696,10 +958,12 @@ static uint32_t serve_read(uint64_t slba, uint32_t nblocks, uint64_t prp1, uint6
 	return SC_SUCCESS;
 }
 
-static void process_io(void)
+/* Decode the SQE in sqe[]. A read appends its chunks at ft_q[ft_qn] and does
+ * not push them. On the FT601 path the caller commits the chunks later, after
+ * every host DMA for this batch has finished. */
+static uint32_t process_io(void)
 {
 	uint8_t  opcode = sqe[0] & 0xff;
-	uint16_t cid    = sqe[0] >> 16;
 	uint64_t prp1   = (uint64_t)sqe[6] | ((uint64_t)sqe[7] << 32);
 	uint64_t prp2   = (uint64_t)sqe[8] | ((uint64_t)sqe[9] << 32);
 	uint64_t slba   = (uint64_t)sqe[10] | ((uint64_t)sqe[11] << 32);
@@ -708,24 +972,7 @@ static void process_io(void)
 
 	switch (opcode) {
 	case 0x02: /* Read */
-#ifdef DISK_BACKEND_FT601
-		ft_qn = 0;
-#endif
 		status = serve_read(slba, nblk, prp1, prp2);
-#ifdef DISK_BACKEND_FT601
-		if (status == SC_SUCCESS) {
-			int i;
-			for (i = 0; i < ft_qn; i++) {
-				if (disk_dma_push(ft_q[i].addr, ft_q[i].lba, ft_q[i].nblk)) {
-					disk_dma_cancel_write(1);
-					status = SC_DATA_XFER_ERROR;
-					break;
-				}
-			}
-			if (status == SC_SUCCESS && disk_dma_wait())
-				status = SC_DATA_XFER_ERROR;
-		}
-#endif
 		break;
 	case 0x00: /* Flush: nothing to do on a read-only volume */
 		break;
@@ -737,7 +984,7 @@ static void process_io(void)
 		break;
 	}
 
-	post_cqe(&iocq, REG_CQ1HDBL, 1, iosq.pos, cid, 0, status);
+	return status;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -758,18 +1005,119 @@ static void service_admin_sq(void)
 	}
 }
 
-static void service_io_sq(void)
+static int io_take_sqe(void)
 {
 	uint16_t tail = (uint16_t)(NVME_REG(REG_SQ1TDBL) & 0xffff);
-	while (iosq.pos != tail) {
-		if (host_read(iosq.base + (uint32_t)iosq.pos * 64, sqe, 16))
+
+	if (iosq.pos == tail)
+		return 0;
+	/* An IO command is decoded from CDW0 and CDW6..12. The last three
+	 * words are not fetched; each one is its own request on the link. */
+	if (host_read(iosq.base + (uint32_t)iosq.pos * 64, sqe, 13))
+		return -1;
+	iosq.pos++;
+	if (iosq.pos >= iosq.size)
+		iosq.pos = 0;
+	return 1;
+}
+
+static void service_io_sq(void)
+{
+#ifdef DISK_BACKEND_FT601
+	/* A batch of reads, each staged completely (SQE + PRP list) before
+	 * any is pushed. Staging is host DMA and runs only while the disk
+	 * writer is idle. Every push after the first is CSRs, after ACCEPT, so
+	 * those USB headers leave during the first payload without touching
+	 * host memory. Completions are host writes and wait until every
+	 * payload has retired. */
+	for (;;) {
+		struct {
+			uint16_t cid;
+			uint16_t sqhd;
+			uint32_t status;
+			int q0;
+			int qn;
+		} cmd[FT_BATCH_MAX];
+		int n = 0;
+		int xfer_err = 0;
+		int i;
+
+		ft_qn = 0;
+		prof_start();
+		while (n < ft_batch) {
+			int took = io_take_sqe();
+			int q0;
+			uint32_t status;
+
+			if (took < 0) {
+				if (n == 0)
+					return;
+				break;
+			}
+			if (took == 0)
+				break;
+			prof_add(PROF_SQE);
+			q0 = ft_qn;
+			status = process_io();
+			prof_add(PROF_DECODE);
+			if (status != SC_SUCCESS || ft_qn == q0) {
+				ft_qn = q0;
+				if (post_cqe_deferred(&iocq, REG_CQ1HDBL, 1, iosq.pos,
+						      sqe[0] >> 16, 0, status))
+					return;
+				continue;
+			}
+			cmd[n].cid = (uint16_t)(sqe[0] >> 16);
+			cmd[n].sqhd = iosq.pos;
+			cmd[n].status = status;
+			cmd[n].q0 = q0;
+			cmd[n].qn = ft_qn - q0;
+			n++;
+		}
+		if (n == 0)
 			return;
-		iosq.pos++;
-		if (iosq.pos >= iosq.size)
-			iosq.pos = 0;
-		process_io();
-		tail = (uint16_t)(NVME_REG(REG_SQ1TDBL) & 0xffff);
+
+		if (commit_chunks(cmd[0].q0, cmd[0].qn))
+			xfer_err = 1;
+		prof_add(PROF_COMMIT);
+		for (i = 1; i < n && !xfer_err; i++) {
+			if (disk_dma_wait_accept() ||
+			    commit_chunks(cmd[i].q0, cmd[i].qn))
+				xfer_err = 1;
+		}
+		prof_add(PROF_COMMIT2);
+		if (!xfer_err && disk_dma_wait())
+			xfer_err = 1;
+		prof_add(PROF_PAYLOAD);
+		/* Whatever failed, the writer must be idle before the completions
+		 * go out through the other engine. */
+		if (xfer_err)
+			disk_dma_cancel_write(1);
+
+		for (i = 0; i < n; i++) {
+			if (xfer_err)
+				cmd[i].status = SC_DATA_XFER_ERROR;
+			if (post_cqe_deferred(&iocq, REG_CQ1HDBL, 1, cmd[i].sqhd,
+					      cmd[i].cid, 0, cmd[i].status))
+				return;
+		}
+		prof_add(PROF_CQE);
+		prof_round(n);
 	}
+#else
+	for (;;) {
+		uint32_t status;
+		uint16_t cid;
+		int took = io_take_sqe();
+
+		if (took <= 0)
+			return;
+		cid = sqe[0] >> 16;
+		status = process_io();
+		if (post_cqe(&iocq, REG_CQ1HDBL, 1, iosq.pos, cid, 0, status))
+			return;
+	}
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -831,6 +1179,13 @@ int main(void)
 	/* Enable our MSI side (vector 0); the PCIe core still gates on the host
 	 * having enabled MSI in config space. */
 	pcie_msi_enable_write(1);
+
+#ifdef DISK_BACKEND_FT601
+	timer0_en_write(0);
+	timer0_load_write(0xffffffff);
+	timer0_reload_write(0xffffffff);
+	timer0_en_write(1);
+#endif
 
 	uart_puts("\r\nNVMe Squirrel controller\r\n");
 	uart_puts("blocks=0x");

@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Read-path profile and MSI delay of the FPGA NVMe (FT601 build).
+
+The firmware counts sys clock cycles per phase of its read path and returns
+them in vendor log page 0xC0. Three vendor features tune it: 0xC0 is the
+delay between a completion entry and its MSI, 0xC1 the bytes asked for per
+USB read, 0xC2 how many commands are staged per round. All of it goes through
+the kernel's admin passthrough, so the nvme driver stays bound. Needs root.
+
+    nvme_fpga_stat.py                       print the counters and settings
+    nvme_fpga_stat.py --delay 2000          set the MSI delay (cycles)
+    nvme_fpga_stat.py --chunk 4096          bytes per USB read, 2048 or 4096
+    nvme_fpga_stat.py --batch 4             commands per round, 1..4
+    nvme_fpga_stat.py -- dd if=... of=...   profile one command
+
+The device is found by PCI address, never by nvmeN index.
+"""
+
+import argparse
+import ctypes
+import fcntl
+import glob
+import mmap
+import os
+import struct
+import subprocess
+import sys
+
+NVME_IOCTL_ADMIN_CMD = 0xC0484E41
+# opcode, flags, rsvd, nsid, cdw2, cdw3, metadata, addr, metadata_len,
+# data_len, cdw10..cdw15, timeout_ms, result
+PASSTHRU = struct.Struct("<BBHIIIQQIIIIIIIIII")
+
+OP_GET_LOG = 0x02
+OP_SET_FEATURES = 0x09
+OP_GET_FEATURES = 0x0A
+PROF_LOG_ID = 0xC0
+IRQ_DELAY_FID = 0xC0
+CHUNK_FID = 0xC1
+BATCH_FID = 0xC2
+PROF_MAGIC = 0x464F5250
+LOG_WORDS = 16
+
+PHASES = (
+    "fetch submission entries",
+    "decode + PRP list",
+    "push first command",
+    "header bursts + push rest",
+    "payload (USB + PCIe)",
+    "completion entries",
+)
+
+
+def find_ctrl(pci):
+    """Return /dev/nvmeN for the controller at `pci`, checked by model."""
+    names = glob.glob(f"/sys/bus/pci/devices/{pci}/nvme/nvme*")
+    if len(names) != 1:
+        raise SystemExit(f"no nvme controller bound at {pci}")
+    with open(os.path.join(names[0], "model")) as f:
+        model = f.read().strip()
+    if "FPGA NVMe" not in model:
+        raise SystemExit(f"{pci} is {model!r}, not the FPGA NVMe")
+    return "/dev/" + os.path.basename(names[0])
+
+
+def admin(fd, opcode, cdw10=0, cdw11=0, nsid=0, addr=0, data_len=0):
+    cmd = bytearray(PASSTHRU.pack(opcode, 0, 0, nsid, 0, 0, 0, addr, 0,
+                                  data_len, cdw10, cdw11, 0, 0, 0, 0, 5000, 0))
+    status = fcntl.ioctl(fd, NVME_IOCTL_ADMIN_CMD, cmd)
+    if status:
+        raise SystemExit(f"admin opcode {opcode:#x} failed, status {status:#x}")
+    return PASSTHRU.unpack(cmd)[-1]
+
+
+def read_profile(fd):
+    # A page of its own: the log is written by DMA and must not share one.
+    page = mmap.mmap(-1, mmap.PAGESIZE)
+    try:
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(page))
+        admin(fd, OP_GET_LOG, cdw10=PROF_LOG_ID | ((LOG_WORDS - 1) << 16),
+              nsid=0xFFFFFFFF, addr=addr, data_len=4 * LOG_WORDS)
+        words = struct.unpack_from(f"<{LOG_WORDS}I", page)
+    finally:
+        addr = None
+        page.close()
+    if words[0] != PROF_MAGIC:
+        raise SystemExit(f"no profile page (got {words[0]:#010x}); old firmware?")
+    return {
+        "hz": words[1],
+        "now": words[2],
+        "delay": words[3],
+        "rounds": words[4],
+        "commands": words[5],
+        "phases": words[6:6 + len(PHASES)],
+        "chunk": words[12],
+        "batch": words[13],
+    }
+
+
+def report(before, after):
+    def delta(a, b):
+        return (b - a) & 0xFFFFFFFF
+
+    us = 1e6 / after["hz"]
+    cmds = delta(before["commands"], after["commands"])
+    rounds = delta(before["rounds"], after["rounds"])
+    wall = delta(before["now"], after["now"]) * us
+    print(f"commands {cmds}  rounds {rounds}  MSI delay {after['delay']} cycles  "
+          f"chunk {after['chunk']}  batch {after['batch']}")
+    if not cmds:
+        return
+    spent = [delta(a, b) * us for a, b in zip(before["phases"], after["phases"])]
+    total = sum(spent)
+    print(f"{'phase':<28}{'us/command':>12}{'share':>8}")
+    for name, t in zip(PHASES, spent):
+        print(f"{name:<28}{t / cmds:>12.1f}{100 * t / total:>7.1f}%")
+    print(f"{'read path total':<28}{total / cmds:>12.1f}")
+    # The cycle counter wraps every 2^32 cycles (43 s at 100 MHz).
+    print(f"{'wall clock between samples':<28}{wall / cmds:>12.1f}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--pci", default="0000:16:00.0", help="PCI address of the FPGA")
+    ap.add_argument("--delay", type=int, help="set the MSI delay in sys clock cycles")
+    ap.add_argument("--chunk", type=int, choices=(2048, 4096), help="bytes per USB read")
+    ap.add_argument("--batch", type=int, choices=(1, 2, 3, 4), help="commands staged per round")
+    ap.add_argument("command", nargs="*", help="command to profile (after --)")
+    args = ap.parse_args()
+
+    fd = os.open(find_ctrl(args.pci), os.O_RDWR)
+    try:
+        if args.delay is not None:
+            if not 1 <= args.delay < (1 << 20):
+                raise SystemExit("delay must be 1..1048575 cycles")
+            admin(fd, OP_SET_FEATURES, cdw10=IRQ_DELAY_FID, cdw11=args.delay)
+        if args.chunk is not None:
+            admin(fd, OP_SET_FEATURES, cdw10=CHUNK_FID, cdw11=args.chunk)
+        if args.batch is not None:
+            admin(fd, OP_SET_FEATURES, cdw10=BATCH_FID, cdw11=args.batch)
+        if args.command:
+            before = read_profile(fd)
+            rc = subprocess.call(args.command)
+            report(before, read_profile(fd))
+            return rc
+        else:
+            prof = read_profile(fd)
+            print(f"MSI delay {prof['delay']} cycles, chunk {prof['chunk']} bytes, "
+                  f"batch {prof['batch']}; {prof['commands']} commands "
+                  f"in {prof['rounds']} rounds")
+            for name, cycles in zip(PHASES, prof["phases"]):
+                print(f"{name:<28}{cycles:>12} cycles")
+        return 0
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

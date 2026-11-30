@@ -32,8 +32,6 @@ from litex.soc.cores.clock import S7PLL
 from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.integration.builder import Builder as LiteXBuilder
-from litex.soc.interconnect.csr import CSRStorage, CSRStatus, AutoCSR
-
 from litepcie.phy.s7pciephy import S7PCIEPHY
 from litepcie.core import LitePCIeEndpoint, LitePCIeMSI
 from litepcie.frontend.wishbone import LitePCIeWishboneBridge
@@ -43,6 +41,7 @@ from gateware.disk_image import build_fat12_image, image_to_words
 from gateware.ft601 import FT601Sync
 from gateware.ft601_link import FT601CpuLink
 from gateware.disk_read_dma import DiskReadDMA
+from gateware.nvme_irq import NVMeIRQ
 
 from platforms.pcie_squirrel import Platform
 
@@ -103,14 +102,6 @@ def _nvme_regs_init(ready_timeout=32):
     init[0x04 // 4] = cap_hi
     init[0x08 // 4] = 0x0001_0400             # VS 1.4.0
     return init
-
-
-class NVMeIRQ(Module, AutoCSR):
-    """Firmware-pulsed MSI source: write 1 to `send` to raise one MSI (vector 0)."""
-    def __init__(self):
-        self.send  = CSRStorage(1, description="Write 1 to generate one MSI (vector 0).")
-        self.pulse = Signal()
-        self.comb += self.pulse.eq(self.send.re & self.send.storage)
 
 
 class SoCNVMeSquirrel(SoCCore):
@@ -205,16 +196,16 @@ class SoCNVMeSquirrel(SoCCore):
         # MSI --------------------------------------------------------------------------------
         self.submodules.pcie_msi = pcie_msi = LitePCIeMSI()
         self.comb += pcie_msi.source.connect(pcie_phy.msi)
-        self.submodules.nvme_irq = nvme_irq = NVMeIRQ()
+        self.submodules.nvme_irq = nvme_irq = NVMeIRQ(delay=2000)
         self.comb += pcie_msi.irqs[0].eq(nvme_irq.pulse)
 
         # Disk backing store -----------------------------------------------------------------
         if backend == "ft601":
-            # TX holds a handful of 16-byte READ headers. RX has to absorb
-            # four 4 KiB replies while the PCIe writer drains the previous one.
+            # TX holds one command of READ headers plus END (16*4 + 4 words,
+            # with margin). RX holds the payload stream while PCIe drains it.
             self.submodules.usb_phy = FT601Sync(
                 platform.request("usb_fifo"), dw=32, timeout=256,
-                read_fifo_depth=8192, write_fifo_depth=64)
+                read_fifo_depth=16384, write_fifo_depth=128)
             self.submodules.ft601 = cpu_link = FT601CpuLink(self.usb_phy)
             self.submodules.disk_dma = disk_dma = DiskReadDMA(endpoint)
             self.comb += [
