@@ -39,7 +39,26 @@ IRQ_DELAY_FID = 0xC0
 CHUNK_FID = 0xC1
 BATCH_FID = 0xC2
 PROF_MAGIC = 0x464F5250
-LOG_WORDS = 18
+LOG_WORDS = 34
+
+# A round of reads that ended in a transfer error. The driver retries those
+# commands, so a fault can pass without an I/O error on the host.
+FAULT_STEPS = {
+    1: "queueing the first command",
+    2: "waiting for a header burst to leave",
+    3: "queueing a later command",
+    4: "waiting for the payload",
+}
+FAULT_CAUSES = {
+    1: "the engine gave up on a reply",
+    2: "the firmware's own wait ran out",
+    3: "the host stopped the controller",
+}
+RX_STATES = ("hunting for a header", "at the opcode", "at the LBA",
+             "at the block count", "inside a payload")
+TX_STATES = ("idle", "sending a READ header", "sending END")
+PCIE_STATES = ("idle", "planning a packet", "waiting for a low dword",
+               "waiting for a high dword", "offering a beat", "closing a packet")
 
 # How the firmware fetches queue entries and PRP lists: one request per
 # dword until bursts have passed its self-check, then one request per read.
@@ -102,7 +121,85 @@ def read_profile(fd):
         "burst_reads": words[15],
         "burst_passes": words[16],
         "burst_faults": words[17],
+        "timer_waits": words[18],
+        "spin_scale": words[19],
+        "fault_rounds": words[20],
+        "fault_first": words[21:28],
+        "engine_fault": words[28:33],
+        "engine_faults": words[33],
     }
+
+
+def waits_line(prof):
+    if prof["timer_waits"]:
+        return "waits bounded by timer0"
+    if prof["spin_scale"] == 0:
+        return "waits bounded by spin counts (image does not say more)"
+    return f"waits bounded by spin counts x{prof['spin_scale']}"
+
+
+def _one_hot(bits, names):
+    hits = [name for i, name in enumerate(names) if bits >> i & 1]
+    return hits[0] if len(hits) == 1 else f"? ({bits:#b})"
+
+
+def fault_lines(prof):
+    """What the image recorded about failed rounds, as lines of text."""
+    rounds, engine = prof["fault_rounds"], prof["engine_faults"]
+    if not rounds and not engine:
+        return ["transfer faults: none"]
+    lines = [f"transfer faults: {rounds} rounds failed, the engine gave up "
+             f"{engine}{'+' if engine == 0xFFFF else ''} times"]
+    if rounds:
+        what, status, cycles, before, at, blocks, words0 = prof["fault_first"]
+        us = 1e6 / prof["hz"]
+        ago = ((prof["now"] - at) & 0xFFFFFFFF) / prof["hz"]
+        lines.append(
+            f"  first failed round: {FAULT_STEPS.get(what & 15, '?')}, "
+            f"{FAULT_CAUSES.get(what >> 4 & 15, '?')}")
+        lines.append(
+            f"    command {(what >> 8 & 15) + 1} of {what >> 12 & 15}, "
+            f"{what >> 16} chunks in the round, {cycles * us / 1000:.3f} ms into it, "
+            f"after {before} good rounds")
+        lines.append(
+            f"    engine status {status:#x}; {ago:.1f} s ago if the cycle "
+            f"counter has not wrapped ({2 ** 32 / prof['hz']:.0f} s)")
+    f0, f1, f2, want_lba, last_lba = prof["engine_fault"]
+    if f0 >> 31:
+        wptr, iptr, rxptr, rptr = (f0 >> shift & 63 for shift in (0, 6, 12, 18))
+        count = f0 >> 24 & 127
+        lines.append(
+            f"  engine at its first fault: {count} chunks queued, "
+            f"{(wptr - iptr) & 63} headers not sent, "
+            f"{(iptr - rxptr) & 63} replies owed, "
+            f"{(rxptr - rptr) & 63} received but not all written")
+        lines.append(
+            f"    receive side {_one_hot(f1 & 31, RX_STATES)}, "
+            f"{f1 >> 20 & 0x7FF} payload words still owed for the chunk")
+        lines.append(
+            f"    waiting for the reply to LBA {want_lba}; the last DATA header "
+            f"that came was for LBA {last_lba}")
+        if rounds:
+            # Only meaningful if the engine's first fault is the one that
+            # failed the first round, which it is unless the firmware's own
+            # wait ran out before.
+            chunks = what >> 16
+            whole = 4 * chunks + 128 * blocks
+            came = ((f2 & 0xFFFFF) - words0) & 0xFFFFF
+            lines.append(
+                f"    {came} USB words came in that round; all its replies are "
+                f"{whole} ({chunks} headers, {blocks} blocks), {whole - came} short")
+        lines.append(
+            f"    header side {_one_hot(f1 >> 5 & 7, TX_STATES)}"
+            f"{', burst on the wire' if f1 >> 14 & 1 else ''}; "
+            f"writer {_one_hot(f1 >> 8 & 63, PCIE_STATES)}, "
+            f"{f2 >> 20 & 0x7FF} words in its FIFO")
+        flags = [name for bit, name in (
+            (15, "a USB word was waiting"), (16, "USB took headers"),
+            (17, "FIFO had room"), (18, "FIFO held a word"),
+            (19, "PCIe port ready")) if f1 >> bit & 1]
+        lines.append(f"    at that moment: {', '.join(flags) or 'nothing ready'}")
+    return lines
 
 
 def burst_line(prof):
@@ -122,6 +219,8 @@ def report(before, after):
     print(f"commands {cmds}  rounds {rounds}  MSI delay {after['delay']} cycles  "
           f"chunk {after['chunk']}  batch {after['batch']}")
     print(burst_line(after))
+    print(waits_line(after))
+    print("\n".join(fault_lines(after)))
     if not cmds:
         return
     spent = [delta(a, b) * us for a, b in zip(before["phases"], after["phases"])]
@@ -164,6 +263,8 @@ def main():
                   f"batch {prof['batch']}; {prof['commands']} commands "
                   f"in {prof['rounds']} rounds")
             print(burst_line(prof))
+            print(waits_line(prof))
+            print("\n".join(fault_lines(prof)))
             for name, cycles in zip(PHASES, prof["phases"]):
                 print(f"{name:<28}{cycles:>12} cycles")
         return 0

@@ -104,16 +104,31 @@ def _nvme_regs_init(ready_timeout=32):
     return init
 
 
+# VexRiscv variants the firmware can run on, and how much sooner each gets
+# through a spin count than "minimal", the core the counts were tuned on.
+# "lite" adds an instruction cache, bypassing and branch prediction. It has
+# no data cache, which matters: the NVMe registers are RAM the host writes
+# behind the CPU's back, and a cached read of a doorbell would be stale.
+# The factor is deliberately on the high side. A delay that runs long is
+# harmless, one that runs short is not.
+CPU_SPIN_SCALE = {
+    "minimal": 1,
+    "lite":    4,
+}
+
+
 class SoCNVMeSquirrel(SoCCore):
     def __init__(self, platform, disk_image=None, endpoint_address_width=64,
-                 backend="rom"):
+                 backend="rom", cpu_variant="minimal", timer_waits=False):
         if backend not in ("rom", "ft601"):
             raise ValueError(f"unknown disk backend {backend!r}")
+        if cpu_variant not in CPU_SPIN_SCALE:
+            raise ValueError(f"unsupported CPU variant {cpu_variant!r}")
         sys_clk_freq = int(100e6)
 
         SoCCore.__init__(self, platform, sys_clk_freq,
             cpu_type             = "vexriscv",
-            cpu_variant          = "minimal",
+            cpu_variant          = cpu_variant,
             integrated_rom_size  = 0x8000,   # 32 KiB firmware ROM.
             integrated_sram_size = 0x4000,   # 16 KiB data/stack.
             uart_name            = "serial",
@@ -231,6 +246,11 @@ class SoCNVMeSquirrel(SoCCore):
         # NVME_REGS_BASE/_SIZE and DISK_IMAGE_BASE/_SIZE are auto-emitted from the
         # add_ram/add_rom region names; only the block size needs a manual define.
         self.add_constant("DISK_BLOCK_SIZE", 512)
+        # How firmware bounds its waits: spin counts stretched for the core,
+        # or time on timer0. See "Bounded waits" in software/soc_nvme/main.c.
+        self.add_constant("WAIT_SPIN_SCALE", CPU_SPIN_SCALE[cpu_variant])
+        if timer_waits:
+            self.add_constant("WAIT_TIMER", 1)
 
     def check_bios_requirements(self):
         for mem in ["rom", "sram"]:
@@ -247,16 +267,21 @@ def main():
     parser.add_argument("--ft601",      action="store_true",
                         help="Back the disk with an image served over FT601")
     parser.add_argument("--disk-size",  default=DEFAULT_DISK_SIZE, type=int, help="Disk image size (bytes)")
+    parser.add_argument("--cpu-variant", default="minimal", choices=sorted(CPU_SPIN_SCALE),
+                        help="VexRiscv variant: minimal is smaller, lite is faster (default: minimal)")
+    parser.add_argument("--timer-waits", action="store_true",
+                        help="Firmware bounds its waits by timer0 time and not by spin counts")
     args = parser.parse_args()
 
+    cpu = dict(cpu_variant=args.cpu_variant, timer_waits=args.timer_waits)
     platform = Platform()
     if args.ft601:
-        soc = SoCNVMeSquirrel(platform, backend="ft601")
+        soc = SoCNVMeSquirrel(platform, backend="ft601", **cpu)
         soc.build_name = "soc_nvme_ft601"
         out_dir = "build/soc_nvme_ft601"
         csr_csv = "test/soc_nvme_ft601_csr.csv"
     else:
-        soc = SoCNVMeSquirrel(platform, disk_image=build_fat12_image(args.disk_size))
+        soc = SoCNVMeSquirrel(platform, disk_image=build_fat12_image(args.disk_size), **cpu)
         soc.build_name = "soc_nvme_squirrel"
         out_dir = "build/soc_nvme_squirrel"
         csr_csv = "test/soc_nvme_csr.csv"

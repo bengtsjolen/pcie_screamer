@@ -71,6 +71,35 @@ class TestFt601Protocol(unittest.TestCase):
         self.assertIsNone(take_burst(junk))
         self.assertLess(len(junk), 4)
 
+    def test_a_burst_that_does_not_add_up_is_reported(self):
+        good = [MAGIC, OP_READ, 3, 1, MAGIC, OP_END, 1, 0]
+        odd = []
+        self.assertEqual(take_burst(list(good), odd), [(3, 1)])
+        self.assertEqual(odd, [])
+
+        # END without its last word swallows the next header's magic. That
+        # read is never answered, and the count in its END shows it.
+        words = [MAGIC, OP_READ, 3, 1, MAGIC, OP_END, 1,
+                 MAGIC, OP_READ, 30, 1, MAGIC, OP_READ, 31, 2, MAGIC, OP_END, 2, 0]
+        self.assertEqual(take_burst(words, odd), [(3, 1)])
+        self.assertEqual(odd, [("burst", [MAGIC, OP_READ, 3, 1, MAGIC, OP_END, 1, MAGIC])])
+        del odd[:]
+        self.assertEqual(take_burst(words, odd), [(31, 2)])
+        self.assertEqual(odd, [("burst", [OP_READ, 30, 1, MAGIC, OP_READ, 31, 2,
+                                          MAGIC, OP_END, 2, 0])])
+
+        # A magic that arrives twice hides its read the same way.
+        del odd[:]
+        words = [MAGIC, MAGIC, OP_READ, 50, 1, MAGIC, OP_READ, 51, 1, MAGIC, OP_END, 2, 0]
+        self.assertEqual(take_burst(words, odd), [(51, 1)])
+        self.assertEqual(len(odd), 1)
+
+        # Words that belong to no header are reported when they are dropped.
+        del odd[:]
+        junk = [1, 2, 3, 4, 5, 6, 7]
+        self.assertIsNone(take_burst(junk, odd))
+        self.assertEqual(odd, [("stray", [1, 2, 3, 4])])
+
     def test_packed_replies_match_the_per_read_swap(self):
         raw = bytes([(i * 7) & 0xff for i in range(BLOCK * 16)])
         image = swap_words(raw)

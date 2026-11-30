@@ -443,6 +443,226 @@ class TestDiskReadDMA(unittest.TestCase):
         self._run(host, usb, limit=10)
         self.assertEqual(seen, {"empty": SLOTS, "full": 0, "over": 0, "cancelled": SLOTS})
 
+    def _bench(self, host, reply_for, ready=lambda cycle: 1, limit=40000):
+        """A host generator against a USB side that answers each burst.
+
+        `reply_for(lba, nblocks)` is the list of words sent for a READ once
+        its END has arrived, or None for no answer. `ready(cycle)` is the
+        PCIe port's ready. Returns every packet the port took as
+        [address, dwords, [words]], and every USB word the engine sent.
+
+        Framing is checked on every beat, and the engine must say it is
+        busy for as long as a packet is open or on offer.
+        """
+        tlps = []
+        sent = []
+        replies = []
+        state = {"stop": False}
+
+        def run(dut):
+            yield from host(dut)
+            state["stop"] = True
+
+        def monitor(dut):
+            tlp = None
+            for cycle in range(limit):
+                if state["stop"]:
+                    break
+                valid = (yield dut.port.source.valid)
+                if valid or tlp is not None:
+                    self.assertEqual((yield dut.status.fields.busy), 1)
+                if valid and (yield dut.port.source.ready):
+                    adr = (yield dut.port.source.adr)
+                    length = (yield dut.port.source.len)
+                    dat = (yield dut.port.source.dat)
+                    if tlp is None:
+                        self.assertEqual((yield dut.port.source.first), 1)
+                        tlp = [adr, length, []]
+                        tlps.append(tlp)
+                    else:
+                        self.assertEqual((yield dut.port.source.first), 0)
+                        self.assertEqual([adr, length], tlp[:2])
+                    tlp[2].append(dat & 0xffffffff)
+                    if length != 1:
+                        tlp[2].append((dat >> 32) & 0xffffffff)
+                    closed = len(tlp[2]) == length
+                    self.assertEqual((yield dut.port.source.last), int(closed))
+                    if closed:
+                        tlp = None
+                yield dut.port.source.ready.eq(ready(cycle))
+                yield
+            self.assertTrue(state["stop"], "the host side did not finish")
+            self.assertIsNone(tlp)
+
+        def usb_tx(dut):
+            yield dut.usb_tx_ready.eq(1)
+            pending = []
+            at = 0
+            while not state["stop"]:
+                if (yield dut.usb_tx_valid):
+                    sent.append((yield dut.usb_tx_data))
+                while at + 4 <= len(sent):
+                    if sent[at] != FT_MAGIC:
+                        at += 1
+                        continue
+                    if sent[at + 1] == FT_OP_READ:
+                        pending.append(reply_for(sent[at + 2], sent[at + 3]))
+                    elif sent[at + 1] == FT_OP_END:
+                        for reply in pending:
+                            replies.extend(reply or [])
+                        del pending[:]
+                    at += 4
+                yield
+
+        def usb_rx(dut):
+            while not state["stop"]:
+                if not replies:
+                    yield dut.usb_rx_valid.eq(0)
+                    yield
+                    continue
+                yield dut.usb_rx_data.eq(replies.pop(0))
+                yield dut.usb_rx_valid.eq(1)
+                yield
+                while not (yield dut.usb_rx_ready) and not state["stop"]:
+                    yield
+            yield dut.usb_rx_valid.eq(0)
+
+        self.ep = _MockEndpoint()
+        dut = DiskReadDMA(self.ep, timeout_cycles=500)
+        run_simulation(dut, [run(dut), monitor(dut), usb_tx(dut), usb_rx(dut)],
+                       vcd_name=None)
+        return tlps, sent
+
+    @staticmethod
+    def _until(dut, field, value, limit):
+        """Wait for a status field. Returns the cycles it took, or None."""
+        for cycle in range(limit):
+            if (yield getattr(dut.status.fields, field)) == value:
+                return cycle
+            yield
+        return None
+
+    def _one_block(self, dut, addr, lba):
+        """Push one block and wait for it. Returns (busy, error, done)."""
+        yield from _push(dut, addr, lba, 1)
+        yield from _flush(dut)
+        yield
+        yield from self._until(dut, "busy", 0, 3000)
+        yield       # `done` follows the queue emptying by a cycle
+        return ((yield dut.status.fields.busy), (yield dut.status.fields.error),
+                (yield dut.status.fields.done))
+
+    def test_a_command_after_a_receive_timeout_still_works(self):
+        # The first command is never answered. The engine gives up on it,
+        # and the next one must be served like any other. The wait used to
+        # stay used up, which failed every command after the first timeout.
+        payload = [0xD0000000 + i for i in range(WORDS_PER_BLOCK)]
+        seen = {}
+
+        def host(dut):
+            yield from _push(dut, 0x3000, 5, 1)
+            yield from _flush(dut)
+            seen["gave up after"] = yield from self._until(dut, "error", 1, 2000)
+            seen["first"] = ((yield dut.status.fields.busy), (yield dut.fault0.fields.taken),
+                             (yield dut.faults.status))
+            yield from _csr_write(dut.cancel, 1)
+            for _ in range(50):
+                yield
+            for lba in (9, 10, 11):
+                seen[lba] = yield from self._one_block(dut, 0x1000 * lba, lba)
+            seen["faults"] = (yield dut.faults.status)
+            seen["words"] = (yield dut.words.status)
+            # The record is of the first fault and does not move after it.
+            seen["record"] = ((yield dut.fault0.fields.count), (yield dut.fault1.fields.rx),
+                              (yield dut.fault1.fields.pay_left), (yield dut.fault2.fields.words))
+
+        tlps, sent = self._bench(host, lambda lba, n: None if lba == 5 else _reply(lba, n, payload))
+        self.assertGreaterEqual(seen["gave up after"], 500)
+        self.assertEqual(seen["first"], (0, 1, 1))
+        for lba in (9, 10, 11):
+            self.assertEqual(seen[lba], (0, 0, 1), lba)
+        self.assertEqual(seen["faults"], 1)
+        self.assertEqual(seen["words"], 3 * (5 + WORDS_PER_BLOCK))
+        # One chunk was queued, the parser was hunting, and nothing had come.
+        self.assertEqual(seen["record"], (1, 0b00001, 0, 0))
+        self.assertEqual([t[0] for t in tlps], [0x1000 * lba + 0x80 * i
+                                                for lba in (9, 10, 11) for i in range(4)])
+        self.assertEqual([w for t in tlps for w in t[2]], payload * 3)
+        # Every burst after the fault is a whole one: header, then END.
+        self.assertEqual(sent[8:], [w for lba in (9, 10, 11) for w in
+                                    (FT_MAGIC, FT_OP_READ, lba, 1, FT_MAGIC, FT_OP_END, 1, 0)])
+
+    def test_a_reply_that_stops_inside_a_packet_still_ends_the_packet(self):
+        # Five payload words arrive and then nothing. Two beats of the first
+        # packet are out and the third is half assembled when the engine
+        # gives up. The packet is finished anyway, busy holds until it is,
+        # and the next command starts a packet of its own.
+        import random
+        rng = random.Random(7)
+        payload = [0xE0000000 + i for i in range(WORDS_PER_BLOCK)]
+        seen = {}
+
+        def host(dut):
+            yield from _push(dut, 0x3000, 5, 1)
+            yield from _flush(dut)
+            yield from self._until(dut, "error", 1, 4000)
+            seen["record"] = ((yield dut.fault1.fields.rx), (yield dut.fault1.fields.pay_left),
+                              (yield dut.fault2.fields.words), (yield dut.fault3.status),
+                              (yield dut.fault4.status))
+            yield from _csr_write(dut.cancel, 1)
+            seen["closing took"] = yield from self._until(dut, "busy", 0, 400)
+            seen["second"] = yield from self._one_block(dut, 0x7000, 9)
+
+        def reply_for(lba, n):
+            reply = _reply(lba, n, payload)
+            return reply[:5 + 5] if lba == 5 else reply
+
+        tlps, _ = self._bench(host, reply_for, ready=lambda cycle: int(rng.random() < 0.3))
+        # Inside the payload of LBA 5 with 123 words owed. Ten words had come:
+        # the pad, the header and five of the payload.
+        self.assertEqual(seen["record"], (0b10000, WORDS_PER_BLOCK - 5, 10, 5, 5))
+        self.assertGreater(seen["closing took"], 0)
+        self.assertEqual(seen["second"], (0, 0, 1))
+        self.assertEqual(tlps[0][:2], [0x3000, 32])
+        self.assertEqual(tlps[0][2][:4], payload[:4])
+        self.assertEqual(len(tlps[0][2]), 32)
+        self.assertEqual([t[0] for t in tlps[1:]], [0x7000 + 0x80 * i for i in range(4)])
+        self.assertEqual([w for t in tlps[1:] for w in t[2]], payload)
+
+    def test_a_cancel_with_the_first_beat_on_offer_still_sends_the_packet(self):
+        # The port has seen the first beat but not taken it. Withdrawing it
+        # would leave the crossbar granted to a packet that never comes.
+        payload = [0xF0000000 + i for i in range(WORDS_PER_BLOCK)]
+        seen = {}
+        gate = {"open": False}
+
+        def host(dut):
+            yield from _push(dut, 0x3000, 5, 1)
+            yield from _flush(dut)
+            for _ in range(2000):
+                if (yield dut.port.source.valid):
+                    break
+                yield
+            for _ in range(300):    # the whole block is in the FIFO by now
+                yield
+            yield from _csr_write(dut.cancel, 1)
+            for _ in range(20):
+                yield
+            seen["held"] = ((yield dut.status.fields.busy), (yield dut.port.source.valid),
+                            (yield dut.status.fields.slots))
+            gate["open"] = True
+            yield from self._until(dut, "busy", 0, 400)
+            seen["second"] = yield from self._one_block(dut, 0x7000, 9)
+
+        tlps, _ = self._bench(host, lambda lba, n: _reply(lba, n, payload),
+                              ready=lambda cycle: int(gate["open"]))
+        self.assertEqual(seen["held"], (1, 1, SLOTS))
+        self.assertEqual(seen["second"], (0, 0, 1))
+        self.assertEqual(tlps[0][:2], [0x3000, 32])
+        self.assertEqual(len(tlps[0][2]), 32)
+        self.assertEqual([t[0] for t in tlps[1:]], [0x7000 + 0x80 * i for i in range(4)])
+        self.assertEqual([w for t in tlps[1:] for w in t[2]], payload)
+
     def test_skips_junk_and_a_mismatched_header(self):
         # Leftover payload and a DATA header for a different LBA must not
         # fail the command. The matching reply is what gets written.

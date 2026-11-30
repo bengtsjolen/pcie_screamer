@@ -84,6 +84,108 @@
 static uint32_t idbuf[1024];           /* 4 KiB identify/log/FT601 scratch */
 
 /* ------------------------------------------------------------------------- */
+/* Bounded waits.                                                            */
+/* ------------------------------------------------------------------------- */
+
+/* Every wait and delay in this file is given twice: as a number of loop
+ * passes and as time. The build picks one.
+ *
+ *   spin counts (default)  No clock reads inside the loops, and the smaller
+ *                          code. The counts were tuned on the "minimal"
+ *                          VexRiscv. A faster core gets through them sooner,
+ *                          so the SoC sets WAIT_SPIN_SCALE to stretch them.
+ *   WAIT_TIMER             Time on timer0, which free-runs at the sys clock.
+ *                          Does not depend on how fast the core is.
+ *
+ * The times are roughly what the counts took on the minimal core, where
+ * 2000 passes of the delay loop measured 0.45 ms.
+ */
+#ifndef WAIT_SPIN_SCALE
+#define WAIT_SPIN_SCALE 1u
+#endif
+#if defined(WAIT_TIMER) && !defined(CSR_TIMER0_BASE)
+#error "WAIT_TIMER needs timer0 in the SoC"
+#endif
+
+#ifdef CSR_TIMER0_BASE
+/* Sys clock cycles since clock_init. Wraps every 2^32 cycles, 43 s at
+ * 100 MHz, so only differences are meaningful. */
+static inline uint32_t cycles_now(void)
+{
+	timer0_update_value_write(1);
+	return 0u - timer0_value_read();
+}
+
+static void clock_init(void)
+{
+	timer0_en_write(0);
+	timer0_load_write(0xffffffff);
+	timer0_reload_write(0xffffffff);
+	timer0_en_write(1);
+}
+#else
+static void clock_init(void) {}
+#endif
+
+struct wait {
+#ifdef WAIT_TIMER
+	uint32_t start;
+	uint32_t cycles;
+	uint32_t polls;
+#else
+	uint32_t left;
+#endif
+};
+
+static inline void wait_begin(struct wait *w, uint32_t spins, uint32_t us)
+{
+#ifdef WAIT_TIMER
+	(void)spins;
+	w->start  = cycles_now();
+	w->cycles = us * (CONFIG_CLOCK_FREQUENCY / 1000000u);
+	w->polls  = 0;
+#else
+	(void)us;
+	w->left = spins * WAIT_SPIN_SCALE;
+#endif
+}
+
+/* Call once per pass of the polling loop. True once the bound is used up. */
+static inline int wait_over(struct wait *w)
+{
+#ifdef WAIT_TIMER
+	/* A look at the clock is two CSR accesses, so not on every pass. */
+	if (++w->polls & 7)
+		return 0;
+	return cycles_now() - w->start >= w->cycles;
+#else
+	if (w->left == 0)
+		return 1;
+	w->left--;
+	return 0;
+#endif
+}
+
+/* Sit out a fixed delay. */
+static void delay(uint32_t spins, uint32_t us)
+{
+#ifdef WAIT_TIMER
+	uint32_t start  = cycles_now();
+	uint32_t cycles = us * (CONFIG_CLOCK_FREQUENCY / 1000000u);
+
+	(void)spins;
+	while (cycles_now() - start < cycles)
+		;
+#else
+	uint32_t i;
+
+	(void)us;
+	for (i = 0; i < spins * WAIT_SPIN_SCALE; i++)
+		(void)NVME_REG(REG_CSTS);
+#endif
+}
+
+/* ------------------------------------------------------------------------- */
 /* UART console helpers.                                                     */
 /* ------------------------------------------------------------------------- */
 
@@ -92,10 +194,11 @@ void litex_startup_init(void) {}
 
 static void uart_putc(char c)
 {
-	unsigned spins = 10000;
+	struct wait w;
 
 	/* A stuck TX FIFO must not wedge the controller. Drop the byte. */
-	while (uart_txfull_read() && spins--)
+	wait_begin(&w, 10000, 2000);
+	while (uart_txfull_read() && !wait_over(&w))
 		;
 	if (!uart_txfull_read())
 		uart_rxtx_write((uint8_t)c);
@@ -159,18 +262,16 @@ static int ctrl_stopping(void)
  * tag pool again so the next request cannot consume it as its own data. */
 static void dma_quiesce(void)
 {
-	unsigned i;
-
-	for (i = 0; i < 20000; i++)
-		(void)NVME_REG(REG_CSTS);
+	delay(20000, 4500);
 	host_dma_cancel_write(1);
 }
 
 static int dma_wait(void)
 {
 	uint32_t s;
-	unsigned spins = 0;
+	struct wait w;
 
+	wait_begin(&w, 2000000u, 500000u);
 	for (;;) {
 		s = host_dma_status_read();
 		if (s & DMA_DONE)
@@ -184,14 +285,14 @@ static int dma_wait(void)
 		 * Linux's shutdown wait during probe is ~1 ms (shutdown_timeout
 		 * stays 0 until Identify succeeds), so we also leave as soon
 		 * as CC says stop. */
-		if (ctrl_stopping() || ++spins > 2000000u) {
+		if (ctrl_stopping() || wait_over(&w)) {
 			host_dma_cancel_write(1);
-			spins = 0;
+			wait_begin(&w, 100000u, 20000u);
 			do {
 				s = host_dma_status_read();
 				if (s & (DMA_DONE | DMA_ERROR))
 					break;
-			} while (++spins < 100000u);
+			} while (!wait_over(&w));
 			if (s & DMA_ERROR)
 				dma_quiesce();
 			return -1;
@@ -334,14 +435,25 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 
 static uint32_t disk_blocks;
 
-static int ft_recv_word(uint32_t *w, unsigned spins)
+/* The next word, if one is waiting. */
+static int ft_take_word(uint32_t *word)
 {
-	while (spins--) {
-		if (ft601_status_read() & FT_RX_VALID) {
-			*w = ft601_rx_read();
+	if (!(ft601_status_read() & FT_RX_VALID))
+		return -1;
+	*word = ft601_rx_read();
+	return 0;
+}
+
+/* The next word of a message whose first word has already been seen. */
+static int ft_recv_word(uint32_t *word)
+{
+	struct wait w;
+
+	wait_begin(&w, 1000, 500);
+	do {
+		if (!ft_take_word(word))
 			return 0;
-		}
-	}
+	} while (!wait_over(&w));
 	return -1;
 }
 
@@ -360,16 +472,13 @@ static void ft_poll(void)
 {
 	uint32_t w, op, blocks, bsize;
 
-	if (!(ft601_status_read() & FT_RX_VALID))
-		return;
-	if (ft_recv_word(&w, 1))
+	if (ft_take_word(&w))
 		return;
 	if (w != FT_MAGIC) {
 		ft_drain();
 		return;
 	}
-	if (ft_recv_word(&op, 1000) || ft_recv_word(&blocks, 1000) ||
-	    ft_recv_word(&bsize, 1000)) {
+	if (ft_recv_word(&op) || ft_recv_word(&blocks) || ft_recv_word(&bsize)) {
 		ft_drain();
 		return;
 	}
@@ -412,6 +521,22 @@ static struct {
 } ft_q[FT_MAX_CHUNKS];
 static int ft_qn;
 
+/* Why the last disk transfer failed, and the engine status at that moment.
+ * Kept for the fault record in the profile log page. */
+enum {
+	FAIL_ENGINE = 1,   /* the engine raised its error bit: a reply timed out */
+	FAIL_WAIT,         /* the firmware's own bound on the wait ran out */
+	FAIL_STOP,         /* the host disabled or shut down the controller */
+};
+static uint32_t disk_fail_cause, disk_fail_status;
+
+static int disk_fail(uint32_t cause, uint32_t status)
+{
+	disk_fail_cause  = cause;
+	disk_fail_status = status;
+	return -1;
+}
+
 static int disk_slots(void)
 {
 	/* The field is wide enough to hold the queue size itself, so an
@@ -422,14 +547,21 @@ static int disk_slots(void)
 
 static int disk_dma_push(uint64_t addr, uint32_t lba, uint32_t nblocks)
 {
-	unsigned spins = 0;
+	struct wait w;
 
+	wait_begin(&w, 2000000u, 1000000u);
 	while (disk_slots() == 0) {
-		if (disk_dma_status_read() & DISK_DMA_ERROR)
-			return -1;
-		if (ctrl_stopping() || ++spins > 2000000u) {
+		uint32_t st = disk_dma_status_read();
+
+		if (st & DISK_DMA_ERROR)
+			return disk_fail(FAIL_ENGINE, st);
+		if (ctrl_stopping()) {
 			disk_dma_cancel_write(1);
-			return -1;
+			return disk_fail(FAIL_STOP, st);
+		}
+		if (wait_over(&w)) {
+			disk_dma_cancel_write(1);
+			return disk_fail(FAIL_WAIT, st);
 		}
 	}
 	disk_dma_addr_lo_write((uint32_t)addr);
@@ -442,39 +574,63 @@ static int disk_dma_push(uint64_t addr, uint32_t lba, uint32_t nblocks)
 
 static int disk_dma_wait(void)
 {
-	unsigned spins = 0;
+	struct wait w;
 
-	while (disk_dma_status_read() & DISK_DMA_BUSY) {
-		if (disk_dma_status_read() & DISK_DMA_ERROR) {
+	wait_begin(&w, 5000000u, 2000000u);
+	for (;;) {
+		uint32_t st = disk_dma_status_read();
+
+		if (st & DISK_DMA_ERROR) {
 			disk_dma_cancel_write(1);
-			return -1;
+			return disk_fail(FAIL_ENGINE, st);
 		}
-		if (ctrl_stopping() || ++spins > 5000000u) {
+		if (!(st & DISK_DMA_BUSY))
+			return 0;
+		if (ctrl_stopping()) {
 			disk_dma_cancel_write(1);
-			return -1;
+			return disk_fail(FAIL_STOP, st);
+		}
+		if (wait_over(&w)) {
+			disk_dma_cancel_write(1);
+			return disk_fail(FAIL_WAIT, st);
 		}
 	}
-	if (disk_dma_status_read() & DISK_DMA_ERROR)
-		return -1;
-	return 0;
+}
+
+/* After a cancel the writer still finishes a packet it had begun, and it is
+ * busy until then. Host DMA is refused while it is, so the completions wait
+ * here. A packet is at most 16 beats: this is microseconds unless the link
+ * is down, and then nothing else works either. */
+static void disk_dma_settle(void)
+{
+	struct wait w;
+
+	wait_begin(&w, 20000u, 5000u);
+	while ((disk_dma_status_read() & DISK_DMA_BUSY) && !wait_over(&w))
+		;
 }
 
 /* Header burst finished. Polling this does not touch the host DMA engine. */
 static int disk_dma_wait_accept(void)
 {
-	unsigned spins = 0;
+	struct wait w;
 
+	wait_begin(&w, 5000000u, 2000000u);
 	for (;;) {
 		uint32_t st = disk_dma_status_read();
 		if (st & DISK_DMA_ERROR) {
 			disk_dma_cancel_write(1);
-			return -1;
+			return disk_fail(FAIL_ENGINE, st);
 		}
 		if (st & DISK_DMA_ACCEPT)
 			return 0;
-		if (ctrl_stopping() || ++spins > 5000000u) {
+		if (ctrl_stopping()) {
 			disk_dma_cancel_write(1);
-			return -1;
+			return disk_fail(FAIL_STOP, st);
+		}
+		if (wait_over(&w)) {
+			disk_dma_cancel_write(1);
+			return disk_fail(FAIL_WAIT, st);
 		}
 	}
 }
@@ -608,10 +764,7 @@ static int post_cqe_nowait(struct nvme_queue *cq, uint16_t head_dbl_off,
  * interrupt and waits for the block-layer timeout. */
 static void cqe_irq(void)
 {
-	unsigned i;
-
-	for (i = 0; i < 2000; i++)
-		(void)NVME_REG(REG_CSTS);
+	delay(2000, 450);
 	nvme_irq_send_write(1);
 }
 
@@ -779,25 +932,55 @@ enum {
 
 static uint32_t prof_cycles[PROF_PHASES];
 static uint32_t prof_rounds, prof_cmds;
-static uint32_t prof_mark;
-
-/* timer0 free-runs downwards from 0xffffffff and wraps. */
-static uint32_t prof_now(void)
-{
-	timer0_update_value_write(1);
-	return timer0_value_read();
-}
+static uint32_t prof_mark, prof_round_start, prof_round_words;
 
 static void prof_start(void)
 {
-	prof_mark = prof_now();
+	prof_mark = prof_round_start = cycles_now();
+	prof_round_words = disk_dma_words_read();
+}
+
+/* Rounds that ended in a transfer error, and what the first one looked
+ * like. A failed round is retried by the driver, so without this record a
+ * fault that the retry covered leaves no trace. */
+enum {
+	FAULT_PUSH_FIRST = 1,   /* queueing the first command */
+	FAULT_ACCEPT,           /* waiting for a header burst to leave */
+	FAULT_PUSH_REST,        /* queueing a later command */
+	FAULT_PAYLOAD,          /* waiting for the payload */
+};
+#define FAULT_WORDS 7
+static uint32_t fault_rounds;
+static uint32_t fault_first[FAULT_WORDS];
+
+static void fault_note(int step, int cmd, int ncmd)
+{
+	uint32_t now = cycles_now();
+	uint32_t blocks = 0;
+	int i;
+
+	if (fault_rounds < 0xffffffffu)
+		fault_rounds++;
+	if (fault_rounds != 1)
+		return;
+	for (i = 0; i < ft_qn; i++)
+		blocks += ft_q[i].nblk;
+	fault_first[0] = (uint32_t)step | (disk_fail_cause << 4) |
+			 ((uint32_t)cmd << 8) | ((uint32_t)ncmd << 12) |
+			 ((uint32_t)ft_qn << 16);
+	fault_first[1] = disk_fail_status;
+	fault_first[2] = now - prof_round_start;   /* cycles into the round */
+	fault_first[3] = prof_rounds;              /* rounds finished before it */
+	fault_first[4] = now;                      /* same clock as idbuf[2] */
+	fault_first[5] = blocks;                   /* 512-byte blocks asked for */
+	fault_first[6] = prof_round_words;         /* engine word count at its start */
 }
 
 static void prof_add(int phase)
 {
-	uint32_t now = prof_now();
+	uint32_t now = cycles_now();
 
-	prof_cycles[phase] += prof_mark - now;
+	prof_cycles[phase] += now - prof_mark;
 	prof_mark = now;
 }
 
@@ -815,7 +998,7 @@ static void build_prof_log(void)
 	buf_clear();
 	idbuf[0] = PROF_MAGIC;
 	idbuf[1] = CONFIG_CLOCK_FREQUENCY;
-	idbuf[2] = 0u - prof_now();            /* cycles since boot, wraps */
+	idbuf[2] = cycles_now();               /* cycles since boot, wraps */
 	idbuf[3] = nvme_irq_delay_read();
 	idbuf[4] = prof_rounds;
 	idbuf[5] = prof_cmds;
@@ -828,6 +1011,22 @@ static void build_prof_log(void)
 	idbuf[15] = burst_reads;
 	idbuf[16] = burst_passes;
 	idbuf[17] = burst_faults;
+	/* How this image bounds its waits: 0 spin counts, 1 timer0. */
+#ifdef WAIT_TIMER
+	idbuf[18] = 1;
+#endif
+	idbuf[19] = WAIT_SPIN_SCALE;
+	/* Transfer faults: how many rounds failed, the first one as the
+	 * firmware saw it, and as the engine recorded it. */
+	idbuf[20] = fault_rounds;
+	for (i = 0; i < FAULT_WORDS; i++)
+		idbuf[21 + i] = fault_first[i];
+	idbuf[21 + FAULT_WORDS] = disk_dma_fault0_read();
+	idbuf[22 + FAULT_WORDS] = disk_dma_fault1_read();
+	idbuf[23 + FAULT_WORDS] = disk_dma_fault2_read();
+	idbuf[24 + FAULT_WORDS] = disk_dma_fault3_read();
+	idbuf[25 + FAULT_WORDS] = disk_dma_fault4_read();
+	idbuf[26 + FAULT_WORDS] = disk_dma_faults_read();
 }
 
 /* Vendor features. Only called between commands, with the writer idle. */
@@ -1124,8 +1323,16 @@ static void service_io_sq(void)
 			int qn;
 		} cmd[FT_BATCH_MAX];
 		int n = 0;
-		int xfer_err = 0;
+		int xfer_err = 0;   /* 0, or the FAULT_ step that failed */
+		int xfer_cmd = 0;
 		int i;
+
+		/* Reads can keep this queue non-empty for as long as the host
+		 * likes. An admin command must not wait behind all of them: the
+		 * driver resets the controller when one takes 60 s. Between
+		 * rounds the writer is idle, so the main loop can serve it. */
+		if (asq.pos != (uint16_t)(NVME_REG(REG_SQ0TDBL) & 0xffff))
+			return;
 
 		ft_qn = 0;
 		prof_start();
@@ -1163,21 +1370,28 @@ static void service_io_sq(void)
 			return;
 
 		if (commit_chunks(cmd[0].q0, cmd[0].qn))
-			xfer_err = 1;
+			xfer_err = FAULT_PUSH_FIRST;
 		prof_add(PROF_COMMIT);
 		for (i = 1; i < n && !xfer_err; i++) {
-			if (disk_dma_wait_accept() ||
-			    commit_chunks(cmd[i].q0, cmd[i].qn))
-				xfer_err = 1;
+			xfer_cmd = i;
+			if (disk_dma_wait_accept())
+				xfer_err = FAULT_ACCEPT;
+			else if (commit_chunks(cmd[i].q0, cmd[i].qn))
+				xfer_err = FAULT_PUSH_REST;
 		}
 		prof_add(PROF_COMMIT2);
-		if (!xfer_err && disk_dma_wait())
-			xfer_err = 1;
+		if (!xfer_err && disk_dma_wait()) {
+			xfer_cmd = n - 1;
+			xfer_err = FAULT_PAYLOAD;
+		}
 		prof_add(PROF_PAYLOAD);
 		/* Whatever failed, the writer must be idle before the completions
 		 * go out through the other engine. */
-		if (xfer_err)
+		if (xfer_err) {
+			fault_note(xfer_err, xfer_cmd, n);
 			disk_dma_cancel_write(1);
+			disk_dma_settle();
+		}
 
 		for (i = 0; i < n; i++) {
 			if (xfer_err)
@@ -1232,8 +1446,6 @@ static void controller_enable(void)
 
 static void controller_disable(void)
 {
-	unsigned i;
-
 	/* Reset the tag pool before clearing RDY. BIOS enumerates this class
 	 * code and can leak a read tag; Linux waits for RDY to fall, then
 	 * programs its own queues. Clearing RDY first would let that Identify
@@ -1242,8 +1454,7 @@ static void controller_disable(void)
 #ifdef DISK_BACKEND_FT601
 	disk_dma_cancel_write(1);
 #endif
-	for (i = 0; i < 1000; i++)
-		(void)NVME_REG(REG_CSTS);
+	delay(1000, 250);
 	NVME_REG(REG_CSTS) = 0;
 	enabled = 0;
 	io_sq_ready = io_cq_ready = 0;
@@ -1258,19 +1469,15 @@ int main(void)
 {
 	uint32_t hb = 0;
 
+	/* First: the waits below may be timed, and the profile uses it. */
+	clock_init();
+
 	/* Ensure controller starts not-ready; CAP/VS come from the ROM init. */
 	NVME_REG(REG_CSTS) = 0;
 
 	/* Enable our MSI side (vector 0); the PCIe core still gates on the host
 	 * having enabled MSI in config space. */
 	pcie_msi_enable_write(1);
-
-#ifdef DISK_BACKEND_FT601
-	timer0_en_write(0);
-	timer0_load_write(0xffffffff);
-	timer0_reload_write(0xffffffff);
-	timer0_en_write(1);
-#endif
 
 	uart_puts("\r\nNVMe Squirrel controller\r\n");
 	uart_puts("blocks=0x");

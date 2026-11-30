@@ -55,6 +55,9 @@ class DiskReadDMA(Module, AutoCSR):
       * ``flush``                  : send every queued header, then END.
       * ``cancel``                 : drop the queue and return to idle.
       * ``status``                 : busy, done, error, and free slot count.
+      * ``fault0..4``              : what the engine looked like the first time
+                                   the receive side gave up (see below).
+      * ``words``                  : USB words taken so far. Wraps.
     """
 
     def __init__(self, endpoint, timeout_cycles=10_000_000):
@@ -78,6 +81,38 @@ class DiskReadDMA(Module, AutoCSR):
             # soon as END has left and before the payload returns.
             CSRField("accept", size=1, description="A push or flush will be accepted."),
         ])
+        # Frozen the first time a reply did not arrive in time. Read-only
+        # diagnostics: nothing in the engine depends on them.
+        self.fault0 = CSRStatus(fields=[
+            CSRField("wptr",  size=bits_for(SLOTS - 1), description="Next slot to push."),
+            CSRField("iptr",  size=bits_for(SLOTS - 1), description="Next header to send."),
+            CSRField("rxptr", size=bits_for(SLOTS - 1), description="Next reply expected."),
+            CSRField("rptr",  size=bits_for(SLOTS - 1), description="Next chunk to retire."),
+            CSRField("count", size=bits_for(SLOTS),     description="Chunks queued."),
+            CSRField("taken", size=1, offset=31,        description="A fault has been recorded."),
+        ])
+        self.fault1 = CSRStatus(fields=[
+            CSRField("rx",       size=5,  description="Receive state: HUNT, OP, LBA, NBLK, PAY."),
+            CSRField("tx",       size=3,  description="Header state: IDLE, SEND, END."),
+            CSRField("pcie",     size=6,  description="Writer state: IDLE, PLAN, TAKE0, TAKE1, FIRE, CLOSE."),
+            CSRField("batch",    size=1,  description="A header burst was on the wire."),
+            CSRField("rx_valid", size=1,  description="A USB word was waiting."),
+            CSRField("tx_ready", size=1,  description="The USB side took headers."),
+            CSRField("fifo_in",  size=1,  description="The payload FIFO had room."),
+            CSRField("fifo_out", size=1,  description="The payload FIFO held a word."),
+            CSRField("port",     size=1,  description="The PCIe port was ready."),
+            CSRField("pay_left", size=11, description="Payload words still owed for the chunk."),
+        ])
+        self.fault2 = CSRStatus(fields=[
+            CSRField("words", size=20, description="The `words` count at that moment."),
+            CSRField("level", size=11, offset=20, description="Words in the payload FIFO."),
+        ])
+        self.fault3 = CSRStatus(32, description="LBA of the reply that was expected.")
+        self.fault4 = CSRStatus(32, description="LBA in the last DATA header that arrived.")
+        self.faults = CSRStatus(16, description="Times the receive side gave up. Stops at 0xffff.")
+        # Firmware reads this when a round starts. With the copy in fault2 it
+        # tells how many words of the failed round came in, to the word.
+        self.words  = CSRStatus(20, description="USB words taken so far. Wraps.")
         self.requester_id = Signal(16)
 
         self.usb_tx_data  = Signal(32)
@@ -108,6 +143,7 @@ class DiskReadDMA(Module, AutoCSR):
         abort     = Signal()
         error     = Signal()
         done      = Signal()
+        closing   = Signal()
         batch     = Signal()
         batch_len = Signal(max=SLOTS + 1)
 
@@ -123,7 +159,9 @@ class DiskReadDMA(Module, AutoCSR):
             flush_fire.eq(self.flush.re & self.flush.storage & ~abort &
                           ~batch & (pending_issue != 0)),
             self.active.eq(count != 0),
-            self.status.fields.busy.eq(self.active),
+            # A cancel empties the queue at once, but a packet that has begun
+            # is still finished. Busy until the port has taken its last beat.
+            self.status.fields.busy.eq(self.active | closing),
             self.status.fields.done.eq(done),
             self.status.fields.error.eq(error),
             self.status.fields.slots.eq(SLOTS - count),
@@ -358,6 +396,11 @@ class DiskReadDMA(Module, AutoCSR):
             )
         )
 
+        # The wait starts over with every round. It used to keep its value
+        # through a timeout: the next header then found it already used up,
+        # and every later command was aborted as soon as it was sent.
+        self.sync += If(abort | bad, rx_wait.eq(0))
+
         # Posted writes --------------------------------------------------------------------------
         # `n` is the dword count of the TLP about to be issued. Even, or exactly 1.
         addr       = Signal(64)
@@ -415,10 +458,18 @@ class DiskReadDMA(Module, AutoCSR):
                 NextState("TAKE0"),
             )
         )
+        # A packet that has started is always finished. The crossbar keeps
+        # the port granted until it sees `last`, and the packetizer would
+        # glue the next packet's beats onto a cut one. `beat` counts the
+        # beats the port has taken, so non-zero here means one is open.
         pcie.act("TAKE0",
             fifo.source.ready.eq(1),
             If(abort,
-                NextState("IDLE"),
+                If(beat != 0,
+                    NextState("CLOSE"),
+                ).Else(
+                    NextState("IDLE"),
+                ),
             ).Elif(fifo.source.valid,
                 NextValue(lo, fifo.source.data),
                 If(single,
@@ -431,7 +482,11 @@ class DiskReadDMA(Module, AutoCSR):
         pcie.act("TAKE1",
             fifo.source.ready.eq(1),
             If(abort,
-                NextState("IDLE"),
+                If(beat != 0,
+                    NextState("CLOSE"),
+                ).Else(
+                    NextState("IDLE"),
+                ),
             ).Elif(fifo.source.valid,
                 NextValue(hi, fifo.source.data),
                 NextState("FIRE"),
@@ -453,8 +508,17 @@ class DiskReadDMA(Module, AutoCSR):
             take_next.eq(~last_beat & ~next_v & ~abort),
             fifo.source.ready.eq(take_next),
             If(abort,
+                # The beat on offer has been seen by the port, so the packet
+                # counts as begun whether or not it was taken this cycle.
                 NextValue(next_v, 0),
-                NextState("IDLE"),
+                If(port.source.ready & last_beat,
+                    NextState("IDLE"),
+                ).Else(
+                    If(port.source.ready,
+                        NextValue(beat, beat + 1),
+                    ),
+                    NextState("CLOSE"),
+                ),
             ).Elif(port.source.ready,
                 If(last_beat,
                     NextValue(addr, addr + (n_tlp << 2)),
@@ -483,4 +547,62 @@ class DiskReadDMA(Module, AutoCSR):
                 NextValue(next_v, 1),
             )
         )
+        # The rest of a cancelled packet. Its address and length are the ones
+        # already announced, so the beats land inside the chunk that was being
+        # written. That command is failed, and its completion is only written
+        # once `busy` has dropped. What the beats carry does not matter.
+        pcie.act("CLOSE",
+            closing.eq(1),
+            port.source.valid.eq(1),
+            port.source.len.eq(Mux(single, 1, n_tlp)),
+            port.source.first.eq(beat == 0),
+            port.source.last.eq(last_beat),
+            port.source.dat.eq(Mux(single, lo, Cat(lo, hi))),
+            If(port.source.ready,
+                If(last_beat,
+                    NextState("IDLE"),
+                ).Else(
+                    NextValue(beat, beat + 1),
+                ),
+            )
+        )
 
+        # Fault record ---------------------------------------------------------------------------
+        words = self.words.status
+        taken = Signal()
+        self.sync += [
+            If(self.usb_rx_valid & self.usb_rx_ready,
+                words.eq(words + 1),
+            ),
+            If(bad,
+                If(self.faults.status != 0xffff,
+                    self.faults.status.eq(self.faults.status + 1),
+                ),
+                If(~taken,
+                    taken.eq(1),
+                    self.fault0.fields.wptr.eq(wptr),
+                    self.fault0.fields.iptr.eq(iptr),
+                    self.fault0.fields.rxptr.eq(rxptr),
+                    self.fault0.fields.rptr.eq(rptr),
+                    self.fault0.fields.count.eq(count),
+                    self.fault1.fields.rx.eq(Cat(*[rx.ongoing(name) for name in
+                        ("HUNT", "OP", "LBA", "NBLK", "PAY")])),
+                    self.fault1.fields.tx.eq(Cat(*[tx.ongoing(name) for name in
+                        ("IDLE", "SEND", "END")])),
+                    self.fault1.fields.pcie.eq(Cat(*[pcie.ongoing(name) for name in
+                        ("IDLE", "PLAN", "TAKE0", "TAKE1", "FIRE", "CLOSE")])),
+                    self.fault1.fields.batch.eq(batch),
+                    self.fault1.fields.rx_valid.eq(self.usb_rx_valid),
+                    self.fault1.fields.tx_ready.eq(self.usb_tx_ready),
+                    self.fault1.fields.fifo_in.eq(fifo.sink.ready),
+                    self.fault1.fields.fifo_out.eq(fifo.source.valid),
+                    self.fault1.fields.port.eq(port.source.ready),
+                    self.fault1.fields.pay_left.eq(pay_left),
+                    self.fault2.fields.words.eq(words),
+                    self.fault2.fields.level.eq(fifo.level),
+                    self.fault3.status.eq(rx_lba),
+                    self.fault4.status.eq(hdr_lba),
+                ),
+            ),
+        ]
+        self.comb += self.fault0.fields.taken.eq(taken)

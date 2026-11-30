@@ -40,7 +40,9 @@ Usage:
 
 import argparse
 import array
+import collections
 import ctypes
+import signal
 import struct
 import sys
 import time
@@ -68,6 +70,7 @@ HELLO_PERIOD = 20.0      # seconds of silence before HELLO is repeated
 STALE_BURST = 1.0        # seconds before a burst with no END is given up
 STATS_IDLE = 0.5         # seconds of silence that end a run of writes
 STATS_MIN_WRITES = 16    # shorter runs are not worth a log line
+RECENT_WRITES = 8192     # reply transfers remembered for SIGUSR1, a few seconds
 
 
 def _on_wire(blob):
@@ -145,11 +148,17 @@ def wire_to_words(raw):
     return [w for w in words if w != _PAD_A and w != _PAD_B]
 
 
-def take_burst(words):
+def take_burst(words, odd=None):
     """Pop one burst of READ headers, up to its END, off the front of `words`.
 
     Returns the (lba, count) pairs, or None if END has not arrived yet. In
     that case only words that cannot belong to a header are dropped.
+
+    END carries how many READs the FPGA sent in the burst, and its last
+    word is zero. With `odd` given, the raw words of a burst that does not
+    add up are appended to it, and so are words that were dropped because
+    they belong to no header. Nothing else changes: the READs that did
+    parse are still answered.
     """
     reads = []
     in_burst = False
@@ -164,11 +173,15 @@ def take_burst(words):
         if op == OP_READ:
             reads.append((words[i + 2], words[i + 3]))
         elif op == OP_END:
+            if odd is not None and (words[i + 2] != len(reads) or words[i + 3] != 0):
+                odd.append(("burst", words[:i + 4]))
             del words[:i + 4]
             return reads
         i += 4
     if not in_burst:
         # No header has started. Keep a possible partial header at the tail.
+        if i and odd is not None:
+            odd.append(("stray", words[:i]))
         del words[:i]
     return None
 
@@ -401,6 +414,25 @@ class _LibusbFt601:
         self.lib.libusb_exit(self.ctx)
 
 
+def dump_recent(recent, words, now):
+    """Print the remembered reply transfers, oldest first.
+
+    One line per transfer: how long ago it started, how long the write
+    took, its size, and the reads it answered as lba+count. The firmware
+    records when a round of reads failed, and this is the other half: did
+    the reads of that round arrive here, and when were they answered.
+    """
+    print(f"recent: {len(recent)} transfers, {len(words)} words waiting for END",
+          flush=True)
+    for started, took, nbytes, bursts in recent:
+        reads = " | ".join(" ".join(f"{lba}+{count}" for lba, count in burst)
+                           for burst in bursts)
+        print(f"recent: -{(now - started) * 1000:.3f} ms  write {took * 1000:.3f} ms  "
+              f"{nbytes} bytes  {reads}", flush=True)
+    if words:
+        print("recent: waiting " + " ".join(f"{w:08x}" for w in words[:64]), flush=True)
+
+
 def serve(dev, image):
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
@@ -415,19 +447,37 @@ def serve(dev, image):
     writes = bursts = sent = 0
     write_s = gap_s = 0.0
     last_write = None
+    # The last transfers, for a look back after the firmware reports a fault.
+    # SIGUSR1 asks for them. The handler only sets a flag: the list is
+    # printed from this loop, between transfers.
+    recent = collections.deque(maxlen=RECENT_WRITES)
+    odd = []
+    asked = [False]
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, lambda signum, frame: asked.__setitem__(0, True))
     while True:
         # Every burst that has fully arrived is answered in one transfer.
         n = 0
-        k = 0
+        answered = []
         while n + BURST_BYTES <= len(out):
-            reads = take_burst(words)
+            reads = take_burst(words, odd)
             if reads is None:
                 break
             n = pack_replies(out, n, view, reads)
-            k += 1
+            answered.append(reads)
+        k = len(answered)
+        if odd:
+            # A header word went missing or came twice on the way here.
+            for kind, raw in odd:
+                print(f"odd {kind}, {len(raw)} words: "
+                      + " ".join(f"{w:x}" for w in raw[:96]), flush=True)
+            del odd[:]
         if n == 0:
             new = dev.read_words(dev.TIMEOUT_MS)
             now = time.monotonic()
+            if asked[0]:
+                asked[0] = False
+                dump_recent(recent, words, time.perf_counter())
             if new:
                 words.extend(new)
                 last_data = now
@@ -436,6 +486,7 @@ def serve(dev, image):
             # many times a millisecond. Everything below goes by the clock.
             if words and now - last_data > STALE_BURST:
                 print(f"burst dropped, {len(words)} words and no END", flush=True)
+                dump_recent(recent, words, time.perf_counter())
                 del words[:]
             if now - max(last_data, last_hello) > HELLO_PERIOD:
                 dev.write(hello)
@@ -456,6 +507,7 @@ def serve(dev, image):
             last_write = None
             continue
         t1 = time.perf_counter()
+        recent.append((t0, t1 - t0, n, answered))
         if last_write is not None:
             gap_s += t0 - last_write
         last_write = t1
