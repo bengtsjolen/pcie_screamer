@@ -29,7 +29,9 @@ bitstream is picked up without restarting this process. It is not resent
 on every idle poll: the FPGA only drains the OUT fifo from its main loop,
 and the firmware prints a line on the UART for every HELLO it sees.
 A failed USB write is retried; it does not kill the process, or the probe
-sits out the admin timeout.
+sits out the admin timeout. If the FT601 drops off the bus (libusb -4),
+the handle is closed and the process waits for 0403:601f, then opens it
+again and sends HELLO. The session command is not retried in a loop.
 
 libftd3xx is used when it loads. Otherwise the server talks to the FT601
 directly with libusb: interface 1, bulk OUT 0x02 and bulk IN 0x82.
@@ -340,6 +342,14 @@ class _Ft601:
         self.lib.FT_Close(self.handle)
 
 
+class Ft601Lost(Exception):
+    """The open FT601 handle is dead. libusb NO_DEVICE is -4."""
+
+
+class Ft601Missing(Exception):
+    """0403:601f is not on the bus."""
+
+
 class _LibusbFt601:
     """FT601 data channel via libusb.
 
@@ -357,6 +367,7 @@ class _LibusbFt601:
     EP_IN = 0x82
     TIMEOUT_MS = 1000
     ERROR_TIMEOUT = -7
+    ERROR_NO_DEVICE = -4
     SESSION_LEN = 1024 * 128
     _SESSION = struct.Struct("<IBBBBIII")
 
@@ -371,7 +382,8 @@ class _LibusbFt601:
             self.ctx, self.VID, self.PID)
         if not self.handle:
             self.lib.libusb_exit(self.ctx)
-            raise SystemExit("FT601 (0403:601f) not found")
+            self.ctx = None
+            raise Ft601Missing("FT601 (0403:601f) not found")
         self._idx = 0
         # Reused for every transfer. Allocating 16 KiB per poll was a visible
         # part of the gap between two replies.
@@ -385,7 +397,11 @@ class _LibusbFt601:
                 self.lib.libusb_close(self.handle)
                 self.lib.libusb_exit(self.ctx)
                 raise SystemExit(f"libusb_claim_interface({iface}) failed: {rc}")
-        self._discard_stale()
+        try:
+            self._discard_stale()
+        except Ft601Lost:
+            self.close()
+            raise
 
     def _bind(self):
         lib = self.lib
@@ -415,6 +431,8 @@ class _LibusbFt601:
         rc = self.lib.libusb_bulk_transfer(
             self.handle, endpoint, buf, n, ctypes.byref(got),
             self.TIMEOUT_MS if timeout is None else timeout)
+        if rc == self.ERROR_NO_DEVICE:
+            raise Ft601Lost(rc)
         return rc, got.value
 
     def _session(self, cmd, length):
@@ -478,10 +496,15 @@ class _LibusbFt601:
         return False
 
     def close(self):
+        handle, self.handle = self.handle, None
+        if not handle:
+            return
         for iface in (self.IFACE_DATA, self.IFACE_CMD):
-            self.lib.libusb_release_interface(self.handle, iface)
-        self.lib.libusb_close(self.handle)
-        self.lib.libusb_exit(self.ctx)
+            self.lib.libusb_release_interface(handle, iface)
+        self.lib.libusb_close(handle)
+        if self.ctx:
+            self.lib.libusb_exit(self.ctx)
+            self.ctx = None
 
 
 def dump_recent(recent, words, now):
@@ -590,6 +613,30 @@ def serve(dev, image):
         sent += n
 
 
+def open_ft601(libname, wait=False):
+    """Open the FT601. The first attempt exits if it is absent.
+
+    After a disconnect, wait until 0403:601f is back and open that device.
+    A fresh open sends no traffic; the caller sends HELLO.
+    """
+    announced = False
+    while True:
+        try:
+            dev = _Ft601(libname)
+            print(f"opened FT601 via {libname}", flush=True)
+            return dev
+        except OSError as exc:
+            if not announced:
+                print(f"{libname} unavailable ({exc}); using libusb", flush=True)
+                announced = True
+        try:
+            return _LibusbFt601()
+        except Ft601Missing:
+            if not wait:
+                raise SystemExit("FT601 (0403:601f) not found")
+            time.sleep(0.5)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("image", help="Plain disk image file")
@@ -600,17 +647,31 @@ def main():
     args = parser.parse_args()
     image = load_image(args.image) if args.load else open_image(args.image)
     dev = None
+    reconnect = False
     try:
-        try:
-            dev = _Ft601(args.lib)
-            print(f"opened FT601 via {args.lib}", flush=True)
-        except OSError as exc:
-            print(f"{args.lib} unavailable ({exc}); using libusb", flush=True)
-            dev = _LibusbFt601()
-        try:
-            serve(dev, image)
-        except KeyboardInterrupt:
-            print("stopped", flush=True)
+        while True:
+            try:
+                dev = open_ft601(args.lib, wait=reconnect)
+            except Ft601Lost as exc:
+                print(f"FT601 disconnected (rc={exc}); waiting for 0403:601f",
+                      flush=True)
+                dev = None
+                reconnect = True
+                continue
+            except KeyboardInterrupt:
+                print("stopped", flush=True)
+                break
+            try:
+                serve(dev, image)
+            except Ft601Lost as exc:
+                print(f"FT601 disconnected (rc={exc}); waiting for 0403:601f",
+                      flush=True)
+                dev.close()
+                dev = None
+                reconnect = True
+            except KeyboardInterrupt:
+                print("stopped", flush=True)
+                break
     finally:
         if dev is not None:
             dev.close()
