@@ -651,7 +651,7 @@ static int commit_chunks(int q0, int qn)
 	return 0;
 }
 
-static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
+static int host_write_disk(uint64_t addr, uint64_t disk_off, unsigned nbytes)
 {
 	if ((disk_off | nbytes) & (BLOCK_SIZE - 1))
 		return -1;
@@ -662,7 +662,7 @@ static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
 		if (ft_qn >= FT_MAX_CHUNKS)
 			return -1;
 		ft_q[ft_qn].addr = addr;
-		ft_q[ft_qn].lba  = disk_off / BLOCK_SIZE;
+		ft_q[ft_qn].lba  = (uint32_t)(disk_off / BLOCK_SIZE);
 		ft_q[ft_qn].nblk = n / BLOCK_SIZE;
 		ft_qn++;
 		addr     += n;
@@ -672,7 +672,7 @@ static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
 	return 0;
 }
 #else
-static int host_write_disk(uint64_t addr, uint32_t disk_off, unsigned nbytes)
+static int host_write_disk(uint64_t addr, uint64_t disk_off, unsigned nbytes)
 {
 	unsigned ndw = nbytes / 4;
 	unsigned i;
@@ -1169,7 +1169,7 @@ static void process_admin(void)
 
 static uint32_t serve_read(uint64_t slba, uint32_t nblocks, uint64_t prp1, uint64_t prp2)
 {
-	uint32_t disk_off = (uint32_t)(slba * BLOCK_SIZE);
+	uint64_t disk_off = slba * BLOCK_SIZE;
 	uint32_t remaining = nblocks * BLOCK_SIZE;
 	uint32_t offset = (uint32_t)(prp1 & (PAGE_SIZE - 1));
 	uint32_t chunk;
