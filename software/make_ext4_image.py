@@ -4,7 +4,8 @@
 Each file is copied to the root of the image under its own name. The image
 is only as large as the file data, a 4 MiB journal and the ext4 metadata,
 with a little free space left over. File bytes are written once, straight
-into the image.
+into the image. The journal is then written empty, with a valid superblock,
+so a read-only mount can open it without replaying anything.
 
 Usage:
     software/make_ext4_image.py -o image.ext4 file1 file2
@@ -25,6 +26,9 @@ BLOCK = 4096
 JOURNAL_MIB = 4
 MIN_IMAGE = 16 * 1024 * 1024
 FREE_SLACK = 1 * 1024 * 1024
+# Journal superblock, big-endian, as fs/jbd2 reads it on every mount.
+JBD2_MAGIC = 0xC03B3998
+JBD2_SUPERBLOCK_V2 = 4
 
 
 def _need(tool):
@@ -141,6 +145,58 @@ def _copy(image, files):
         os.unlink(commands)
 
 
+def _journal_blocks(image):
+    # dumpe2fs exits with an error when the journal superblock is still
+    # blank, which is the case this step exists to repair. The inode number
+    # is in the report either way.
+    result = subprocess.run(["dumpe2fs", "-h", image], text=True, capture_output=True)
+    inode = None
+    for line in result.stdout.splitlines():
+        if line.startswith("Journal inode:"):
+            inode = int(line.split(":", 1)[1].strip())
+    if inode is None:
+        sys.stderr.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        sys.exit("dumpe2fs did not report a journal inode")
+    text = _run(["debugfs", "-R", f"blocks <{inode}>", image])
+    blocks = [int(token) for token in text.split() if token.isdigit()]
+    if len(blocks) < 2:
+        sys.exit("journal inode has no blocks")
+    return blocks
+
+
+def _seal_journal(image):
+    """Write an empty journal the kernel can open without replaying it.
+
+    A read-only mount still reads the journal superblock before it trusts
+    the root directory. mkfs leaves that block unwritten unless lazy journal
+    init is disabled, and an unwritten block has no journal magic, so the
+    mount stops with "no valid journal superblock". s_start 0 means the log
+    is empty, so there is nothing to replay and the mount does not write.
+    """
+    blocks = _journal_blocks(image)
+    superblock = bytearray(BLOCK)
+
+    def store(offset, value):
+        superblock[offset:offset + 4] = value.to_bytes(4, "big")
+
+    store(0x00, JBD2_MAGIC)
+    store(0x04, JBD2_SUPERBLOCK_V2)
+    store(0x0C, BLOCK)
+    store(0x10, len(blocks))
+    store(0x14, 1)  # s_first, block where transactions would begin
+    store(0x18, 1)  # s_sequence
+    store(0x1C, 0)  # s_start, 0 means the journal is empty
+    zeros = bytes(BLOCK)
+    with open(image, "r+b") as handle:
+        for block in blocks[1:]:
+            handle.seek(block * BLOCK)
+            handle.write(zeros)
+        # Last, so a repeated block number cannot wipe the superblock.
+        handle.seek(blocks[0] * BLOCK)
+        handle.write(superblock)
+
+
 def _check_sizes(image, files):
     for name, _src, size in files:
         text = _run(["debugfs", "-R", f'stat "{name}"', image])
@@ -190,6 +246,7 @@ def main():
             sys.exit("filesystem stayed too small for the file data")
         _copy(output, files)
         _check_sizes(output, files)
+        _seal_journal(output)
     except BaseException:
         if os.path.exists(output):
             os.unlink(output)
