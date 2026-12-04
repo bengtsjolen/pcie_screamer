@@ -413,6 +413,8 @@ class TestFt601Protocol(unittest.TestCase):
         self.assertEqual(pieces, [(0x02, 0x00, 32, 160), (0x02, 0x00, 8, 32)])
         self.assertEqual(_tlp_fields(wide_beats[0]), (0x00, 40))
         self.assertEqual(tunnel_read_dwords(wide_beats), 40)
+        one = array("I", pcileech_beats(tlp_mrd(0x2000, 32)))
+        self.assertEqual(tunnel_read_dwords(one), 40)
         blob = ft601_memory_reply(reads, [0x0032A067])
         tlps = _leechcore_tlps(blob)
         self.assertEqual(len(tlps), 1)
@@ -438,7 +440,7 @@ class TestFt601Protocol(unittest.TestCase):
         # 1024 dwords. The reply is still 32 completions.
         self.assertEqual(_tlp_fields(beats[0]), (0x20, 0))
         self.assertEqual(len(beats), 8)
-        self.assertEqual(tunnel_read_dwords(beats), 1024)
+        self.assertEqual(tunnel_read_dwords(beats), 1280)
         self.assertEqual(len(reads), 32)
         self.assertEqual(reads[0], (0x80, 0x00, 32, 4096))
         self.assertEqual(reads[1][3], 3968)

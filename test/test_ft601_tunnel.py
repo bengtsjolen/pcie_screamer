@@ -18,7 +18,22 @@ from gateware.ft601_tunnel import FT_OP_REPLY, FT_OP_STREAM, FT_OP_TUNNEL, ST_OK
 from gateware.ft601_link import FT601CpuLink
 from gateware.disk_read_dma import FT_MAGIC, FT_PAD
 from litex.soc.cores.usb_fifo import phy_description
-from nvme_ft601_server import pcileech_beats, tlp_mrd, tlp_mwr
+from nvme_ft601_server import pcileech_beats, tlp_mrd, tlp_mwr, _bswap32
+
+
+def _records(payload, tag, bytecount, lower):
+    """Logical words of one 32-dword completion, the shape the tunnel emits."""
+    h0 = _bswap32((0x4A << 24) | 32)
+    h1 = _bswap32(bytecount & 0xFFF)
+    h2 = _bswap32(((tag & 0xFF) << 8) | (lower & 0x7F))
+    words = [0xE0000008, h0, h1, h2, *payload[:4]]
+    rest = list(payload[4:])
+    while rest:
+        status = 0xE4000000 if len(rest) <= 7 else 0xE0000000
+        words.append(status)
+        words.extend(rest[:7])
+        rest = rest[7:]
+    return words
 
 
 class _MockPort:
@@ -327,8 +342,9 @@ class TestFt601Tunnel(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [(0x2000, 32)])
-        self.assertEqual(tx[:32], _to_link(range(0x2000 >> 2, (0x2000 >> 2) + 32)))
-        self.assertEqual(tx[32:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x82, 0]))
+        data = list(range(0x2000 >> 2, (0x2000 >> 2) + 32))
+        self.assertEqual(tx[:40], _to_link(_records(data, 0, 128, 0)))
+        self.assertEqual(tx[40:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x82, 0]))
 
     def test_a_zero_length_read_is_1024_dwords(self):
         dut = self.dut
@@ -388,8 +404,12 @@ class TestFt601Tunnel(unittest.TestCase):
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [(0x2000 + 128 * i, 32) for i in range(32)])
         base = 0x2000 >> 2
-        self.assertEqual(tx[:1024], _to_link(range(base, base + 1024)))
-        self.assertEqual(tx[1024:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x90, 0]))
+        expect = []
+        for i in range(32):
+            chunk = list(range(base + i * 32, base + (i + 1) * 32))
+            expect.extend(_records(chunk, 0, (1024 - i * 32) * 4, 0))
+        self.assertEqual(tx[:1280], _to_link(expect))
+        self.assertEqual(tx[1280:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x90, 0]))
 
     def test_a_read_longer_than_32_dwords_is_split(self):
         dut = self.dut

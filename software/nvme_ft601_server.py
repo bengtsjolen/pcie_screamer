@@ -334,14 +334,34 @@ def _mrd64_32_dwords(beats):
             or beats[5::8] != array.array("I", (0x77000000,)) * count
             or beats[7::8] != array.array("I", (0x77040000,)) * count):
         return None
-    return count * 32
+    for lo, hi in zip(beats[6::8], beats[4::8]):
+        addr = (_bswap32(hi) << 32) | _bswap32(lo)
+        if not _records_on_fpga(addr, 32):
+            return None
+    return count * 40
+
+
+def _records_on_fpga(addr, length):
+    """True when the tunnel emits LeechCore records for this read.
+
+    Every issued chunk is then 32 dwords, and each one is five records
+    on the wire. A length that is not a multiple of 32, or that breaks
+    at a 4 KiB boundary, stays raw dwords.
+    """
+    if length <= 0 or length > 1024 or (length & 31) or (addr & 4):
+        return False
+    if (addr & 0x7F) == 0:
+        return True
+    room = 1024 - ((addr >> 2) & 0x3FF)
+    return room >= length
 
 
 def tunnel_read_dwords(beats):
-    """Completion dwords a PCILeech beat stream will return.
+    """Dwords the tunnel writes before its REPLY trailer.
 
     ``None`` if the beats are not a sequence of memory reads and writes
-    the gateware accepts. Writes contribute nothing.
+    the gateware accepts. Writes contribute nothing. A read the FPGA
+    frames contributes 40 words per 32 data dwords.
     """
     if len(beats) < 2 or len(beats) % 2 or len(beats) > TUNNEL_MAX_WORDS:
         return None
@@ -368,7 +388,14 @@ def tunnel_read_dwords(beats):
                 length = 1024
             if length > 1024 or len(cur) != hdr:
                 return None
-            total += length
+            if ftype == 0x20:
+                addr = (_bswap32(cur[2]) << 32) | _bswap32(cur[3])
+            else:
+                addr = _bswap32(cur[2])
+            if _records_on_fpga(addr, length):
+                total += (length // 32) * 40
+            else:
+                total += length
         elif ftype in (0x40, 0x60):
             hdr = 4 if ftype == 0x60 else 3
             if length < 1 or length > 32 or len(cur) != hdr + length:
@@ -672,6 +699,16 @@ def _reply_32(reads, payload):
         sp += 128
     parts.append(_FT_MARKER)
     return b"".join(parts)
+
+
+def _copy_records(data, groups):
+    """USB bytes of `groups` completions the FPGA already framed, plus the marker."""
+    need = 40 * groups
+    if isinstance(data, array.array):
+        blob = data[:need].tobytes()
+    else:
+        blob = struct.pack(f"<{need}I", *list(data)[:need])
+    return blob + _FT_MARKER
 
 
 def ft601_memory_reply(reads, data, ok=True):
@@ -1685,7 +1722,15 @@ class TunnelHub:
         if kind == "udpraw":
             reads = self.raw_reads or []
             self.raw_reads = None
-            self._send_raw(ft601_memory_reply(reads, payload, status == ST_OK), dest)
+            groups = len(reads)
+            framed = (status == ST_OK and groups
+                      and all(nwords == 32 for _t, _l, nwords, _b in reads)
+                      and len(payload) >= 40 * groups)
+            if framed:
+                blob = _copy_records(payload, groups)
+            else:
+                blob = ft601_memory_reply(reads, payload, status == ST_OK)
+            self._send_raw(blob, dest)
             return
         if kind == "udp6":
             self._send_udp6(dest, cookie, status, payload)

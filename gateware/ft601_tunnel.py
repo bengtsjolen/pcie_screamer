@@ -40,7 +40,10 @@
 # dwords, which is what the TLP buffer holds. A read length of 0 means 1024
 # dwords. The issuer splits a read into requests of at most 32 dwords, on an
 # 8-byte boundary, broken at 4 KiB, with four of those requests in flight.
-# Completions stay in request order.
+# When every chunk of a read is 32 dwords, each chunk leaves as five
+# LeechCore records (40 words) instead of 32 raw dwords. Anything else is
+# still the raw dwords, and the host builds those records. Completions stay
+# in request order.
 
 from migen import *
 from migen.genlib.fifo import SyncFIFOBuffered
@@ -172,9 +175,34 @@ class TunnelEngine(Module):
         pipe_arm = Signal()
         rd_ready = Signal()
         lens = Array(Signal(6) for _ in range(STREAM_ISSUE))
+        # One descriptor per in-flight chunk. A framed chunk is emitted as
+        # five 8-word records; the tag and byte count are fixed when issued.
+        frame_q = Array(Signal() for _ in range(STREAM_ISSUE))
+        tag_q = Array(Signal(8) for _ in range(STREAM_ISSUE))
+        bc_q = Array(Signal(13) for _ in range(STREAM_ISSUE))
+        lo_q = Array(Signal(7) for _ in range(STREAM_ISSUE))
         len_w = Signal(max=STREAM_ISSUE)
         len_r = Signal(max=STREAM_ISSUE)
         len_n = Signal(max=STREAM_ISSUE + 1)
+        tlp_tag = Signal(8)
+        issue_tag = Signal(8)
+        issue_frame = Signal()
+        extra = Signal(24)
+        framed = Signal()
+        hdr_left = Signal(3)
+        hdr_kind = Signal(2)
+        pcount = Signal(6)
+        cur_tag = Signal(8)
+        cur_bc = Signal(13)
+        cur_lo = Signal(7)
+        hdr_word = Signal(32)
+        h1 = Signal(32)
+        h2 = Signal(32)
+        wire_need = Signal(24)
+        emit_hdr = Signal()
+        uniform = Signal()
+        page_off = Signal(10)
+        page_room = Signal(11)
 
         self.comb += [
             swapped.eq(bswap32(tlp_rd.dat_r)),
@@ -235,8 +263,35 @@ class TunnelEngine(Module):
             can_rd.eq((issue_left != 0) & (outstanding < STREAM_ISSUE) &
                       (len_n < STREAM_ISSUE) & (rd_n != 0) & ~abort &
                       (sfifo.level <= (STREAM_FIFO - STREAM_ISSUE * STREAM_TLP))),
-            rd_ready.eq(parsed & (need != 0) & (pushed == need) &
+            rd_ready.eq(parsed & (need != 0) & (pushed == wire_need) &
                         (issue_left == 0) & (outstanding == 0) & (skid_n == 0)),
+            # A multiple of 32 dwords, 8-byte aligned, that never breaks into
+            # a shorter chunk at a 4 KiB boundary. Those chunks are records.
+            page_off.eq(addr[2:12]),
+            page_room.eq(1024 - page_off),
+            uniform.eq((length[:5] == 0) & (length != 0) & ~addr[2] &
+                       ((addr[2:7] == 0) | (page_room >= length))),
+            wire_need.eq(need + extra),
+            h1.eq(bswap32(Cat(cur_bc[:12], Constant(0, 20)))),
+            h2.eq(bswap32(Cat(cur_lo, Constant(0, 1), cur_tag, Constant(0, 16)))),
+            If(hdr_kind == 0,
+                If(hdr_left == 4,
+                    hdr_word.eq(0xE0000008),
+                ).Elif(hdr_left == 3,
+                    hdr_word.eq(0x2000004A),
+                ).Elif(hdr_left == 2,
+                    hdr_word.eq(h1),
+                ).Else(
+                    hdr_word.eq(h2),
+                ),
+            ).Elif(hdr_kind == 2,
+                hdr_word.eq(0xE4000000),
+            ).Else(
+                hdr_word.eq(0xE0000000),
+            ),
+            emit_hdr.eq(framed & (hdr_left != 0) & ~abort &
+                        (pushed < wire_need) &
+                        ((skid_n != 0) | (pcount != 0))),
             If(out_en,
                 self.tx_valid.eq(sfifo.readable & burst),
                 self.tx_data.eq(sfifo.dout),
@@ -268,6 +323,17 @@ class TunnelEngine(Module):
                 NextValue(issue_addr, issue_addr + (rd_n << 2)),
                 Case(len_w, {i: NextValue(lens[i], rd_n)
                              for i in range(STREAM_ISSUE)}),
+                Case(len_w, {i: NextValue(frame_q[i], issue_frame)
+                             for i in range(STREAM_ISSUE)}),
+                Case(len_w, {i: NextValue(tag_q[i], issue_tag)
+                             for i in range(STREAM_ISSUE)}),
+                Case(len_w, {i: NextValue(bc_q[i], (issue_left << 2)[:13])
+                             for i in range(STREAM_ISSUE)}),
+                Case(len_w, {i: NextValue(lo_q[i], issue_addr[:7])
+                             for i in range(STREAM_ISSUE)}),
+                If(issue_frame,
+                    NextValue(extra, extra + 8),
+                ),
                 NextValue(len_w, len_w + 1),
                 NextValue(len_n, len_next),
                 NextValue(outstanding, out_next),
@@ -336,7 +402,7 @@ class TunnelEngine(Module):
                     ),
                 ]
             body = [
-                port.sink.ready.eq(((skid_n == 0) & comp_on & ~abort) |
+                port.sink.ready.eq(((skid_n == 0) & comp_on & ~abort & ~emit_hdr) |
                                    (abort & (rst_cnt < 8))),
                 If(abort & (rst_cnt < 8),
                     self.ctrl_rst.eq(1),
@@ -345,6 +411,14 @@ class TunnelEngine(Module):
                     NextValue(comp_on, 0),
                 ).Elif(port.sink.valid & (skid_n == 0) & port.sink.err & comp_on,
                     *_give_up(),
+                ).Elif(emit_hdr,
+                    If(sfifo.writable,
+                        sfifo.we.eq(1),
+                        sfifo.din.eq(hdr_word),
+                        NextValue(hdr_left, hdr_left - 1),
+                        NextValue(pushed, pushed + 1),
+                    ),
+                    *skid_issue,
                 ).Elif(skid_n != 0,
                     If(sfifo.writable,
                         sfifo.we.eq(1),
@@ -352,6 +426,17 @@ class TunnelEngine(Module):
                         NextValue(skid0, skid1),
                         NextValue(skid_n, skid_n - 1),
                         NextValue(pushed, pushed + 1),
+                        NextValue(pcount, pcount + 1),
+                        # A status word sits in front of payload dwords 4, 11,
+                        # 18 and 25. The one before 25 closes the TLP.
+                        If(framed & ((pcount + 1 == 4) | (pcount + 1 == 11) |
+                                    (pcount + 1 == 18)),
+                            NextValue(hdr_left, 1),
+                            NextValue(hdr_kind, 1),
+                        ).Elif(framed & (pcount + 1 == 25),
+                            NextValue(hdr_left, 1),
+                            NextValue(hdr_kind, 2),
+                        ),
                     ),
                     *skid_issue,
                 ).Elif(port.sink.valid & comp_on,
@@ -385,10 +470,22 @@ class TunnelEngine(Module):
                 ).Elif(~comp_on & (len_n != 0) & ~abort,
                     Case(len_r, {i: NextValue(comp_left, lens[i])
                                  for i in range(STREAM_ISSUE)}),
+                    Case(len_r, {i: NextValue(framed, frame_q[i])
+                                 for i in range(STREAM_ISSUE)}),
+                    Case(len_r, {i: NextValue(cur_tag, tag_q[i])
+                                 for i in range(STREAM_ISSUE)}),
+                    Case(len_r, {i: NextValue(cur_bc, bc_q[i])
+                                 for i in range(STREAM_ISSUE)}),
+                    Case(len_r, {i: NextValue(cur_lo, lo_q[i])
+                                 for i in range(STREAM_ISSUE)}),
+                    Case(len_r, {i: NextValue(hdr_left, Mux(frame_q[i], 4, 0))
+                                 for i in range(STREAM_ISSUE)}),
+                    NextValue(hdr_kind, 0),
+                    NextValue(pcount, 0),
                     NextValue(comp_on, 1),
                 ).Elif(do_pad & abort & (rst_cnt >= 8) & (skid_n == 0) &
                        (outstanding == 0) & (issue_left == 0) &
-                       (pushed != need) & sfifo.writable,
+                       (pushed < wire_need) & sfifo.writable,
                     *pad,
                 ).Elif((outstanding != 0) & ~abort,
                     If(wait == timeout_cycles - 1,
@@ -447,12 +544,16 @@ class TunnelEngine(Module):
                 NextValue(tlp_n, 0),
                 NextValue(abort, 0),
                 NextValue(need, 0),
+                NextValue(extra, 0),
                 NextValue(parsed, 0),
                 NextValue(out_en, 0),
                 NextValue(issue_left, 0),
                 NextValue(outstanding, 0),
                 NextValue(skid_n, 0),
                 NextValue(comp_on, 0),
+                NextValue(framed, 0),
+                NextValue(hdr_left, 0),
+                NextValue(pcount, 0),
                 NextValue(pushed, 0),
                 NextValue(sent, 0),
                 NextValue(scount, 0),
@@ -554,6 +655,10 @@ class TunnelEngine(Module):
         )
         usb.act("COUNT",
             *pipe(True),
+            # Tag byte of the second header dword. It stays with this TLP
+            # while the next one is parsed.
+            tlp_rd.adr.eq(1),
+            NextValue(tlp_tag, tlp_rd.dat_r[16:24]),
             If(Mux(is_write, tlp_n != (hdr_len + length), tlp_n != hdr_len),
                 NextValue(status, ST_UNSUP),
                 NextValue(reply_n, 0),
@@ -598,6 +703,8 @@ class TunnelEngine(Module):
                 If(~abort,
                     NextValue(issue_addr, addr),
                     NextValue(issue_left, length),
+                    NextValue(issue_tag, tlp_tag),
+                    NextValue(issue_frame, uniform),
                 ),
                 NextValue(need, need + length),
                 NextValue(out_en, 1),
@@ -662,7 +769,7 @@ class TunnelEngine(Module):
         usb.act("R_WAIT",
             *pipe(True, True),
             If((issue_left == 0) & (outstanding == 0) & (skid_n == 0) &
-               (pushed == need) & (~abort | (rst_cnt >= 8)),
+               (pushed == wire_need) & (~abort | (rst_cnt >= 8)),
                 If(need == 0,
                     NextValue(reply_n, 0),
                     NextValue(reply_i, 0),
@@ -673,7 +780,7 @@ class TunnelEngine(Module):
             ),
         )
         usb.act("R_DRAIN",
-            If(sent == need,
+            If(sent == wire_need,
                 NextValue(out_en, 0),
                 NextValue(reply_n, 0),
                 NextValue(reply_i, 0),
@@ -735,6 +842,7 @@ class TunnelEngine(Module):
             If(self.rx_valid,
                 NextValue(cookie, self.rx_data),
                 NextValue(need, 0),
+                NextValue(extra, 0),
                 NextValue(parsed, 0),
                 NextValue(abort, 0),
                 NextValue(issue_left, 0),
