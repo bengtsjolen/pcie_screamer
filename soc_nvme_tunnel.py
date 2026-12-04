@@ -21,7 +21,13 @@ from platforms.pcie_squirrel import Platform
 class SoCNVMeTunnel(SoCNVMeSquirrel):
     def _connect_ft601(self, platform, endpoint, pcie_phy):
         self.submodules.usb_phy = FT601Sync(
-            platform.request("usb_fifo"), dw=32, timeout=256,
+            platform.request("usb_fifo"), dw=32,
+            # Once a reply word is waiting, keep reading the command for
+            # this many cycles before turning around. 16384 cycles is one
+            # full read FIFO. The deadline still fires, so a command
+            # larger than the FIFO cannot pin the PHY in read. Disk
+            # bursts hold read themselves and are not cut by this.
+            timeout=16384,
             # Disk replies are a handful of words and still leave immediately.
             # 2048 words is 8 KiB in front of the chip, so a PCIe gap does
             # not flush a short packet. Deeper than this does not fit the
@@ -60,7 +66,10 @@ class SoCNVMeTunnel(SoCNVMeSquirrel):
             tunnel.cpu_tx_data.eq(cpu_link.tx.storage),
             tunnel.cpu_tx_valid.eq(cpu_link.tx.re),
             cpu_link.ext_cpu_tx_ready.eq(tunnel.cpu_tx_ready),
-            self.usb_phy.hold_read.eq(disk_dma.active | tunnel.receiving),
+            # Disk payloads must not be torn. A tunnel command is not held:
+            # the read timeout above is what lets a slice of it land before
+            # the reply takes the bus.
+            self.usb_phy.hold_read.eq(disk_dma.active),
         ]
 
 

@@ -73,6 +73,7 @@ import array
 import collections
 import ctypes
 import mmap
+import select
 import signal
 import socket
 import struct
@@ -90,7 +91,6 @@ OP_REPLY = 7
 OP_STREAM = 8
 # Beat words, not TLPs. A message holds as many TLPs as fit in this.
 TUNNEL_MAX_WORDS = 1 << 20
-TUNNEL_QUIET = 0.02
 STREAM_MAX_DWORDS = 4 << 20
 # A stream request on the tunnel socket starts with this word, then cookie,
 # dword count, address low, address high. A normal request starts with the cookie.
@@ -285,6 +285,27 @@ def _tlp_fields(dword):
     return ftype, length
 
 
+def _mrd64_32_dwords(beats):
+    """Dwords returned by a run of 32-dword 64-bit memory reads.
+
+    ``None`` when the beats are not that shape. The compare is a handful
+    of memory scans; walking every beat in Python costs more than the
+    USB transfer of a 112 KiB round.
+    """
+    n = len(beats)
+    if not isinstance(beats, array.array) or n < 8 or n % 8:
+        return None
+    count = n // 8
+    if (beats[0::8] != array.array("I", (_tlp_len(0x20, 32),)) * count
+            or beats[2::8] != array.array("I", (0xFF000000,)) * count
+            or beats[1::8] != array.array("I", (0x77000000,)) * count
+            or beats[3::8] != array.array("I", (0x77000000,)) * count
+            or beats[5::8] != array.array("I", (0x77000000,)) * count
+            or beats[7::8] != array.array("I", (0x77040000,)) * count):
+        return None
+    return count * 32
+
+
 def tunnel_read_dwords(beats):
     """Completion dwords a PCILeech beat stream will return.
 
@@ -293,6 +314,9 @@ def tunnel_read_dwords(beats):
     """
     if len(beats) < 2 or len(beats) % 2 or len(beats) > TUNNEL_MAX_WORDS:
         return None
+    fast = _mrd64_32_dwords(beats)
+    if fast is not None:
+        return fast
     total = 0
     cur = []
     saw_last = False
@@ -328,8 +352,11 @@ def pack_tunnel(cookie, words):
     """TUNNEL message. `words` are the PCILeech beats, logical endian."""
     if len(words) < 2 or len(words) > TUNNEL_MAX_WORDS or len(words) % 2:
         raise ValueError(f"tunnel payload is {len(words)} words")
-    return HEADER.pack(MAGIC, OP_TUNNEL, cookie & 0xFFFFFFFF, len(words)) + struct.pack(
-        f"<{len(words)}I", *words)
+    if isinstance(words, array.array):
+        body = words.tobytes()
+    else:
+        body = struct.pack(f"<{len(words)}I", *words)
+    return HEADER.pack(MAGIC, OP_TUNNEL, cookie & 0xFFFFFFFF, len(words)) + body
 
 
 def pack_stream(cookie, addr, dwords):
@@ -785,7 +812,10 @@ class _LibusbFt601:
         """Arm IN and queue the reads before the FPGA is told to send."""
         self.end_read()
         length = max(int(session), self.SESSION_LEN)
-        length = min(length, 4 << 20) & ~1023
+        # The chip closes the session at this length. The REPLY trailer
+        # has to fit after the payload, so a 4 MiB read needs more than
+        # a 4 MiB session. Past this, the read is continued below.
+        length = min(length, 16 << 20) & ~1023
         if not self._session(1, length):
             length = self.SESSION_LEN
             if not self._session(1, length):
@@ -847,7 +877,9 @@ class _LibusbFt601:
             return self._take_primed(timeout)
         if not self._in_open:
             length = max(int(session), self.SESSION_LEN)
-            length = min(length, self.SESSION_LEN * 8) & ~1023
+            # Same ceiling as the primed session, so the rest of a reply
+            # that ran past the first arm still has room for its trailer.
+            length = min(length, 16 << 20) & ~1023
             if not self._session(1, length):
                 length = self.SESSION_LEN
                 if not self._session(1, length):
@@ -884,7 +916,7 @@ class _LibusbFt601:
         if not self._order:
             return []
         self._pump(0)
-        words = []
+        words = array.array("I")
         for _ in range(8):
             if not self._order or self._result[self._order[0]] is None:
                 break
@@ -895,21 +927,23 @@ class _LibusbFt601:
     def write_fed(self, data):
         """Write `data` in small pieces, draining IN between them.
 
-        The FPGA emits the reply while it is still reading the command. A
-        single bulk write of the whole command fills the IN buffers and
-        then stalls both pipes.
+        The reply is several times the command, and only 256 KiB of IN is
+        posted at a time. A write that waits for the whole chunk to land
+        fills those reads, the FPGA stops, and the write never returns to
+        post more. A short timeout comes back so the reads can be refilled.
         """
         blob = bytes(data)
         off = 0
-        early = []
+        early = array.array("I")
         stalls = 0
         buf = ctypes.create_string_buffer(blob, len(blob))
         while off < len(blob):
-            if not self._in_open and not self.prime_stream(4 << 20):
+            if not self._in_open and not self.prime_stream(16 << 20):
                 return False, early
+            early.extend(self._harvest_ready())
             n = min(16 * 1024, len(blob) - off)
             rc, sent = self._bulk(
-                self.EP_OUT, ctypes.c_void_p(ctypes.addressof(buf) + off), n, 100)
+                self.EP_OUT, ctypes.c_void_p(ctypes.addressof(buf) + off), n, 20)
             if sent:
                 off += sent
                 stalls = 0
@@ -1027,7 +1061,10 @@ class TunnelHub:
         if self.client is None or self.pending is not None or self.waiting is not None:
             return
         try:
-            chunk = self.client.recv(4096)
+            # A 112 KiB LeechCore round is about 29 KiB of command. One
+            # read takes the whole thing; 4 KiB at a time put a loop
+            # between the request and the USB write.
+            chunk = self.client.recv(256 * 1024)
         except BlockingIOError:
             return
         except ConnectionError:
@@ -1064,31 +1101,56 @@ class TunnelHub:
         need = _REQ.size + nwords * 4
         if len(self.buf) < need:
             return
-        payload = list(struct.unpack_from(f"<{nwords}I", self.buf, _REQ.size))
+        payload = array.array("I")
+        payload.frombytes(self.buf[_REQ.size:need])
         self.buf = self.buf[need:]
         self.pending = (cookie, payload)
+
+    def _send_client(self, blob):
+        """Write `blob` to the tunnel client.
+
+        The socket is non-blocking so a disk poll is never stuck behind
+        it. A reply larger than the socket buffer used to raise and drop
+        the connection after a few megabytes.
+        """
+        if self.client is None:
+            return
+        view = memoryview(blob)
+        while len(view):
+            try:
+                sent = self.client.send(view)
+            except BlockingIOError:
+                _, ready, _ = select.select([], [self.client], [], 60)
+                if not ready:
+                    self.client.close()
+                    self.client = None
+                    return
+                continue
+            except ConnectionError:
+                self.client.close()
+                self.client = None
+                return
+            if not sent:
+                self.client.close()
+                self.client = None
+                return
+            view = view[sent:]
 
     def _answer(self, cookie, status, payload):
         if self.client is None:
             return
         blob = _ANS.pack(cookie & 0xFFFFFFFF, status, len(payload))
-        if payload:
+        if isinstance(payload, array.array):
+            blob += payload.tobytes()
+        elif payload:
             blob += struct.pack(f"<{len(payload)}I", *payload)
-        try:
-            self.client.sendall(blob)
-        except (BlockingIOError, ConnectionError):
-            self.client.close()
-            self.client = None
+        self._send_client(blob)
 
     def _answer_stream(self, cookie, status, count, first):
         if self.client is None:
             return
         blob = _STREAM_ANS.pack(cookie & 0xFFFFFFFF, status, count, first & 0xFFFFFFFF)
-        try:
-            self.client.sendall(blob)
-        except (BlockingIOError, ConnectionError):
-            self.client.close()
-            self.client = None
+        self._send_client(blob)
 
     def absorb(self, words):
         """Pull one STREAM payload and its REPLY trailer out of `words`.
@@ -1148,7 +1210,7 @@ class TunnelHub:
         self.stream = None
 
     def ready(self, words, now):
-        """True once the disk pipe has been empty for TUNNEL_QUIET seconds."""
+        """True once a request is waiting and the disk pipe has nothing in it."""
         if self.waiting is not None or self.stream is not None:
             return False
         if self.pending is None and self.pending_stream is None:
@@ -1156,10 +1218,7 @@ class TunnelHub:
         if words:
             self.quiet_since = None
             return False
-        if self.quiet_since is None:
-            self.quiet_since = now
-            return False
-        return now - self.quiet_since >= TUNNEL_QUIET
+        return True
 
     def send(self, dev):
         if self.pending_stream is not None:
@@ -1183,9 +1242,12 @@ class TunnelHub:
         if expect >= 256:
             prime = getattr(dev, "prime_stream", None)
             if prime is not None:
+                # Two bytes of session per payload byte, so the trailer
+                # still fits when the read is several megabytes.
                 prime(max(expect * 8, 64 * 1024))
         blob = swap_words(pack_tunnel(cookie, payload))
-        early = []
+        early = array.array("I")
+        t0 = time.perf_counter()
         fed = getattr(dev, "write_fed", None) if expect >= 256 else None
         if fed is not None:
             ok, early = fed(blob)
@@ -1197,8 +1259,7 @@ class TunnelHub:
         else:
             dev.write(blob)
         self.stream = {"cookie": cookie, "count": expect, "got": 0,
-                       "first": 0, "keep": [], "early": early,
-                       "t0": time.perf_counter()}
+                       "first": 0, "keep": array.array("I"), "early": early, "t0": t0}
         self.pending = None
         self.quiet_since = None
 
@@ -1294,13 +1355,15 @@ def serve(dev, image, tunnel=None):
             del odd[:]
         if n == 0:
             now = time.monotonic()
-            if tunnel is not None and tunnel.ready(words, now):
-                tunnel.send(dev)
-            timeout = dev.TIMEOUT_MS
-            if tunnel is not None and (
-                    tunnel.pending is not None or tunnel.pending_stream is not None) and not words:
-                timeout = int(TUNNEL_QUIET * 1000)
-            new = dev.read_words(timeout)
+            if tunnel is not None:
+                # The reply was just handed to the client, so the next
+                # round may already be sitting on the socket.
+                tunnel.poll()
+                if tunnel.ready(words, now):
+                    tunnel.send(dev)
+                if tunnel.stream is not None:
+                    continue
+            new = dev.read_words(dev.TIMEOUT_MS)
             now = time.monotonic()
             if asked[0]:
                 asked[0] = False
