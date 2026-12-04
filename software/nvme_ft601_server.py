@@ -38,6 +38,17 @@ dword-aligned memory read or write of 1..32 dwords, and 3 if the
 completion failed. A write's dword count is 0. ``--tunnel ADDR:PORT``
 listens for one local client; the framing on that socket is little-endian
 cookie, nwords, words, and the answer is cookie, status, nwords, words.
+A request whose first word is ``0x5354524D`` is opcode 8 instead: cookie,
+dword count, address low, address high, and the answer is cookie, status,
+count, and the first dword.
+
+``--udp6 PORT`` and ``--udp8 PORT`` each open one UDP socket. A bare port
+binds 0.0.0.0; ``ADDR:PORT`` binds that address. Opcode 6 is one
+datagram of cookie, nwords, words, which has to fit in a single datagram.
+Its reply is one or more datagrams of cookie, status, total dwords,
+dword offset, count, then that many data dwords, at most 1400 data bytes
+each. Opcode 8 is one datagram of cookie, count, address low, address
+high, and one reply datagram of cookie, status, count, first dword.
 
 One NVMe command is a burst of READ headers followed by END. The server
 reads that whole burst, then writes every DATA reply in one transfer so
@@ -66,6 +77,7 @@ so a header uint32 here is the same uint32 in firmware.
 Usage:
     software/nvme_ft601_server.py disk.img
     software/nvme_ft601_server.py --load disk.img
+    software/nvme_ft601_server.py --udp6 7786 --udp8 7788 disk.img
 """
 
 import argparse
@@ -1016,22 +1028,56 @@ _REQ = struct.Struct("<II")
 _ANS = struct.Struct("<III")
 _STREAM_REQ = struct.Struct("<IIIII")
 _STREAM_ANS = struct.Struct("<IIII")
+# Opcode 6 replies are split so each datagram fits in one Ethernet frame.
+_UDP6_ANS = struct.Struct("<IIIII")
+_UDP8_REQ = struct.Struct("<IIII")
+UDP_CHUNK = 1400
+
+
+def _udp_socket(spec, what):
+    """Bind a non-blocking UDP socket. ``PORT`` is 0.0.0.0, or ``ADDR:PORT``."""
+    if ":" in spec:
+        host, port_s = spec.rsplit(":", 1)
+        if not host:
+            host = "0.0.0.0"
+    else:
+        host, port_s = "0.0.0.0", spec
+    try:
+        port = int(port_s)
+    except ValueError:
+        raise SystemExit(f"bad {what} port {spec!r}")
+    if not 0 <= port <= 65535:
+        raise SystemExit(f"bad {what} port {port}")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    sock.setblocking(False)
+    host, port = sock.getsockname()[:2]
+    print(f"{what} listening on udp {host}:{port}", flush=True)
+    return sock
 
 
 class TunnelHub:
-    """One local client, answered on the FT601 only while the disk pipe is quiet.
+    """Local clients, answered on the FT601 only while the disk pipe is quiet.
 
-    The socket request is cookie, nwords, then nwords little-endian payload
+    The TCP request is cookie, nwords, then nwords little-endian payload
     words. The answer is cookie, status, nwords, then the completion dwords.
+    ``--udp6`` and ``--udp8`` are the same two opcodes on their own datagrams.
     """
 
-    def __init__(self, spec):
-        host, port = spec.rsplit(":", 1)
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind((host, int(port)))
-        self.sock.listen(1)
-        self.sock.setblocking(False)
+    def __init__(self, tcp=None, udp6=None, udp8=None):
+        self.sock = None
+        if tcp is not None:
+            host, port = tcp.rsplit(":", 1)
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind((host, int(port)))
+            self.sock.listen(1)
+            self.sock.setblocking(False)
+            host, port = self.sock.getsockname()[:2]
+            print(f"tunnel listening on {host}:{port}", flush=True)
+        self.udp6 = _udp_socket(udp6, "opcode 6") if udp6 else None
+        self.udp8 = _udp_socket(udp8, "opcode 8") if udp8 else None
         self.client = None
         self.buf = b""
         self.pending = None
@@ -1039,16 +1085,22 @@ class TunnelHub:
         self.stream = None
         self.waiting = None
         self.quiet_since = None
-        print(f"tunnel listening on {host}:{int(port)}", flush=True)
+        # ("tcp", None) or ("udp6"|"udp8", address). Saved onto the stream
+        # so the next datagram can be queued while this reply is still on USB.
+        self.reply_to = ("tcp", None)
 
     def close(self):
         if self.client is not None:
             self.client.close()
             self.client = None
-        self.sock.close()
+        if self.sock is not None:
+            self.sock.close()
+        for sock in (self.udp6, self.udp8):
+            if sock is not None:
+                sock.close()
 
     def _take_client(self):
-        if self.client is not None:
+        if self.sock is None or self.client is not None:
             return
         try:
             self.client, _addr = self.sock.accept()
@@ -1084,15 +1136,17 @@ class TunnelHub:
             _magic, cookie, count, lo, hi = _STREAM_REQ.unpack_from(self.buf)
             self.buf = self.buf[_STREAM_REQ.size:]
             addr = (hi << 32) | lo
+            self.reply_to = ("tcp", None)
             if count < 2 or count & 1 or count > STREAM_MAX_DWORDS or addr & 7:
                 self._answer_stream(cookie, ST_BAD, 0, 0)
                 return
-            self.pending_stream = (cookie, addr, count)
+            self.pending_stream = (cookie, addr, count, self.reply_to)
             return
         if len(self.buf) < _REQ.size:
             return
         cookie, nwords = _REQ.unpack_from(self.buf)
         if nwords > TUNNEL_MAX_WORDS or nwords % 2 or nwords < 2:
+            self.reply_to = ("tcp", None)
             self._answer(cookie, ST_BAD, [])
             self.client.close()
             self.client = None
@@ -1104,7 +1158,85 @@ class TunnelHub:
         payload = array.array("I")
         payload.frombytes(self.buf[_REQ.size:need])
         self.buf = self.buf[need:]
-        self.pending = (cookie, payload)
+        self.reply_to = ("tcp", None)
+        self.pending = (cookie, payload, self.reply_to)
+
+    def _sendto(self, sock, blob, addr):
+        while True:
+            try:
+                sock.sendto(blob, addr)
+                return
+            except BlockingIOError:
+                _, ready, _ = select.select([], [sock], [], 60)
+                if not ready:
+                    return
+            except ConnectionError:
+                return
+
+    def _read_udp(self):
+        """Take one datagram when no request is already queued."""
+        if (self.pending is not None or self.pending_stream is not None
+                or self.stream is not None or self.waiting is not None):
+            return
+        for take, sock in ((self._take_udp6, self.udp6), (self._take_udp8, self.udp8)):
+            if sock is None:
+                continue
+            try:
+                data, addr = sock.recvfrom(65535)
+            except BlockingIOError:
+                continue
+            take(data, addr)
+            return
+
+    def _take_udp6(self, data, addr):
+        if len(data) < 4:
+            return
+        cookie = struct.unpack_from("<I", data)[0]
+        self.reply_to = ("udp6", addr)
+        if len(data) < _REQ.size or (len(data) - _REQ.size) % 4:
+            self._answer(cookie, ST_BAD, [])
+            return
+        cookie, nwords = _REQ.unpack_from(data)
+        if (nwords < 2 or nwords % 2 or nwords > TUNNEL_MAX_WORDS
+                or _REQ.size + nwords * 4 != len(data)):
+            self._answer(cookie, ST_BAD, [])
+            return
+        payload = array.array("I")
+        payload.frombytes(data[_REQ.size:])
+        self.pending = (cookie, payload, self.reply_to)
+
+    def _take_udp8(self, data, addr):
+        if len(data) < 4:
+            return
+        self.reply_to = ("udp8", addr)
+        if len(data) != _UDP8_REQ.size:
+            cookie = struct.unpack_from("<I", data)[0]
+            self._answer_stream(cookie, ST_BAD, 0, 0)
+            return
+        cookie, count, lo, hi = _UDP8_REQ.unpack(data)
+        phys = (hi << 32) | lo
+        if count < 2 or count & 1 or count > STREAM_MAX_DWORDS or phys & 7:
+            self._answer_stream(cookie, ST_BAD, 0, 0)
+            return
+        self.pending_stream = (cookie, phys, count, self.reply_to)
+
+    def _send_udp6(self, addr, cookie, status, payload):
+        if isinstance(payload, array.array):
+            raw = payload.tobytes()
+        elif payload:
+            raw = struct.pack(f"<{len(payload)}I", *payload)
+        else:
+            raw = b""
+        total = len(raw) // 4
+        off = 0
+        while True:
+            chunk = raw[off:off + UDP_CHUNK]
+            n = len(chunk) // 4
+            pkt = _UDP6_ANS.pack(cookie & 0xFFFFFFFF, status, total, off // 4, n) + chunk
+            self._sendto(self.udp6, pkt, addr)
+            off += n * 4
+            if n == 0 or off >= len(raw):
+                break
 
     def _send_client(self, blob):
         """Write `blob` to the tunnel client.
@@ -1137,6 +1269,10 @@ class TunnelHub:
             view = view[sent:]
 
     def _answer(self, cookie, status, payload):
+        kind, dest = self.reply_to
+        if kind == "udp6":
+            self._send_udp6(dest, cookie, status, payload)
+            return
         if self.client is None:
             return
         blob = _ANS.pack(cookie & 0xFFFFFFFF, status, len(payload))
@@ -1147,6 +1283,11 @@ class TunnelHub:
         self._send_client(blob)
 
     def _answer_stream(self, cookie, status, count, first):
+        kind, dest = self.reply_to
+        if kind == "udp8":
+            blob = _STREAM_ANS.pack(cookie & 0xFFFFFFFF, status, count, first & 0xFFFFFFFF)
+            self._sendto(self.udp8, blob, dest)
+            return
         if self.client is None:
             return
         blob = _STREAM_ANS.pack(cookie & 0xFFFFFFFF, status, count, first & 0xFFFFFFFF)
@@ -1192,6 +1333,7 @@ class TunnelHub:
         cookie, status, _payload = got
         if cookie != st["cookie"]:
             status = ST_BAD
+        self.reply_to = st.get("reply_to", self.reply_to)
         if st.get("keep") is not None:
             dt = time.perf_counter() - st["t0"]
             nbytes = st["got"] * 4
@@ -1222,17 +1364,18 @@ class TunnelHub:
 
     def send(self, dev):
         if self.pending_stream is not None:
-            cookie, addr, count = self.pending_stream
+            cookie, addr, count, self.reply_to = self.pending_stream
             prime = getattr(dev, "prime_stream", None)
             if prime is not None:
                 prime(max(count * 8, 64 * 1024))
             dev.write(swap_words(pack_stream(cookie, addr, count)))
             self.stream = {"cookie": cookie, "count": count, "got": 0,
-                           "first": 0, "t0": time.perf_counter()}
+                           "first": 0, "t0": time.perf_counter(),
+                           "reply_to": self.reply_to}
             self.pending_stream = None
             self.quiet_since = None
             return
-        cookie, payload = self.pending
+        cookie, payload, self.reply_to = self.pending
         expect = tunnel_read_dwords(payload)
         if expect is None:
             self._answer(cookie, ST_BAD, [])
@@ -1259,7 +1402,8 @@ class TunnelHub:
         else:
             dev.write(blob)
         self.stream = {"cookie": cookie, "count": expect, "got": 0,
-                       "first": 0, "keep": array.array("I"), "early": early, "t0": t0}
+                       "first": 0, "keep": array.array("I"), "early": early, "t0": t0,
+                       "reply_to": self.reply_to}
         self.pending = None
         self.quiet_since = None
 
@@ -1273,6 +1417,7 @@ class TunnelHub:
     def poll(self):
         self._take_client()
         self._read_client()
+        self._read_udp()
 
 
 def serve(dev, image, tunnel=None):
@@ -1439,10 +1584,16 @@ def main():
     parser.add_argument("--lib", default="libftd3xx.so",
                         help="libftd3xx shared library (default: libftd3xx.so on the loader path)")
     parser.add_argument("--tunnel", metavar="ADDR:PORT",
-                        help="Listen for PCILeech tunnel clients, e.g. 127.0.0.1:7788")
+                        help="TCP listener for opcode 6 and opcode 8, e.g. 127.0.0.1:7788")
+    parser.add_argument("--udp6", metavar="PORT",
+                        help="UDP port for opcode 6. Binds 0.0.0.0, or ADDR:PORT")
+    parser.add_argument("--udp8", metavar="PORT",
+                        help="UDP port for opcode 8. Binds 0.0.0.0, or ADDR:PORT")
     args = parser.parse_args()
     image = load_image(args.image) if args.load else open_image(args.image)
-    tunnel = TunnelHub(args.tunnel) if args.tunnel else None
+    tunnel = None
+    if args.tunnel or args.udp6 or args.udp8:
+        tunnel = TunnelHub(args.tunnel, args.udp6, args.udp8)
     dev = None
     reconnect = False
     try:
