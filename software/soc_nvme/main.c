@@ -428,6 +428,10 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
  *   opcode 8 STREAM a = cookie,      b = dword count, then address low/high
  *                    (FPGA → host). Gateware takes both before this loop.
  *                    A copy that arrives here is discarded, payload included.
+ *   opcode 9 REG    a = cookie,      b = payload words, then that many words.
+ *                    Pairs are PCILeech command or config frames, logical
+ *                    order, flags word second with 0x77 in bits 7:0. A read
+ *                    pushes one reply word. The answer is opcode 7.
  * One request is outstanding at a time. With no HELLO yet, callers fail
  * immediately so boot (server not running) does not wait out the admin timeout.
  */
@@ -439,6 +443,7 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 #define FT_OP_TUNNEL 6u
 #define FT_OP_REPLY  7u
 #define FT_OP_STREAM 8u
+#define FT_OP_REG    9u
 #define FT_RX_VALID (1u << 1)
 #define FT_TX_READY (1u << 0)
 
@@ -464,6 +469,122 @@ static int ft_recv_word(uint32_t *word)
 			return 0;
 	} while (!wait_over(&w));
 	return -1;
+}
+
+static void ft_send_word(uint32_t word)
+{
+	unsigned spins = 10000u;
+
+	while (!(ft601_status_read() & FT_TX_READY) && spins--)
+		;
+	ft601_tx_write(word);
+}
+
+static void ft_send_reply(uint32_t cookie, uint32_t status, uint32_t n, const uint32_t *words)
+{
+	ft_send_word(FT_MAGIC);
+	ft_send_word(FT_OP_REPLY);
+	ft_send_word(cookie);
+	ft_send_word((status << 24) | (n & 0x00ffffffu));
+	while (n--)
+		ft_send_word(*words++);
+}
+
+/* PCILeech core and config registers. The layout matches the FT601 command
+ * the server peeled out of a raw datagram. Writes stick in reg_rw. A read
+ * produces one logical word: address in the high half, value in the low. */
+static uint16_t reg_rw[15];
+
+static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
+{
+	unsigned word = (hi >> 17) & 0xffu;
+	int rw = (hi >> 31) & 1;
+
+	if (cfg) {
+		if (rw) {
+			if (word == 0) return 0x6745;
+			if (word == 2) return 0x0058;
+			return 0;
+		}
+		if (word == 0) return 0x2301;
+		if (word == 2) return 0x0030;
+		if (word == 4) return (uint16_t)(((req & 0xffu) << 8) | (req >> 8));
+		return 0;
+	}
+	if (rw) {
+		if (word < 15) return reg_rw[word];
+		return 0;
+	}
+	if (word == 0) return 0xab89;
+	if (word == 4) return 0x040e;
+	if (word == 5) return 0x0500;
+	return 0;
+}
+
+static void reg_put(uint32_t lo, uint32_t hi)
+{
+	unsigned word = (hi >> 17) & 0xffu;
+	uint16_t value, mask, cur;
+
+	if (((hi >> 8) & 3u) != 3u || !((hi >> 13) & 1u) || ((hi >> 30) & 1u) ||
+	    !((hi >> 31) & 1u) || word >= 15)
+		return;
+	value = (uint16_t)(((lo >> 24) & 0xffu) | (((lo >> 16) & 0xffu) << 8));
+	mask = (uint16_t)(((lo & 0xffu) << 8) | ((lo >> 8) & 0xffu));
+	cur = reg_rw[word];
+	reg_rw[word] = (cur & (uint16_t)~mask) | (value & mask);
+}
+
+static uint32_t reg_word(uint32_t lo, uint32_t hi, uint16_t req)
+{
+	unsigned type = (hi >> 8) & 3u;
+	int cfg = type == 1u;
+	uint16_t value, addr;
+
+	(void)lo;
+	if ((hi >> 30) & 1u)
+		value = 0;
+	else
+		value = reg_get(hi, cfg, req);
+	addr = hi >> 16;
+	if (cfg)
+		value = (uint16_t)((value >> 8) | (value << 8));
+	return ((uint32_t)addr << 16) | value;
+}
+
+#define REG_MAX_PAIRS 32u
+
+static void ft_reg(uint32_t cookie, uint32_t nwords)
+{
+	uint32_t resp[REG_MAX_PAIRS];
+	uint32_t nresp = 0;
+	uint32_t i, sink, lo, hi;
+	uint16_t req = (uint16_t)ft601_req_id_read();
+	int bad = 0;
+
+	if (nwords > REG_MAX_PAIRS * 2u || (nwords & 1u)) {
+		for (i = 0; i < nwords; i++) {
+			if (ft_recv_word(&sink))
+				break;
+		}
+		ft_send_reply(cookie, 1, 0, resp);
+		return;
+	}
+	for (i = 0; i < nwords; i += 2) {
+		if (ft_recv_word(&lo) || ft_recv_word(&hi)) {
+			bad = 1;
+			break;
+		}
+		if ((hi & 0xffu) != 0x77u)
+			continue;
+		if (((hi >> 8) & 3u) == 3u)
+			reg_put(lo, hi);
+		if ((hi >> 12) & 1u) {
+			if (nresp < REG_MAX_PAIRS)
+				resp[nresp++] = reg_word(lo, hi, req);
+		}
+	}
+	ft_send_reply(cookie, bad ? 1u : 0u, bad ? 0u : nresp, resp);
 }
 
 static void ft_drain(void)
@@ -512,6 +633,8 @@ static void ft_poll(void)
 		uint32_t sink;
 		ft_recv_word(&sink);
 		ft_recv_word(&sink);
+	} else if (op == FT_OP_REG) {
+		ft_reg(blocks, bsize);
 	} else {
 		ft_drain();
 	}

@@ -253,6 +253,7 @@ class SoCNVMeSquirrel(SoCCore):
             disk_dma.usb_rx_valid.eq(cpu_link.dma_rx_valid),
             cpu_link.dma_rx_ready.eq(disk_dma.usb_rx_ready),
             disk_dma.requester_id.eq(pcie_phy.id),
+            cpu_link.pcie_id.eq(pcie_phy.id),
             self.usb_phy.hold_read.eq(disk_dma.active),
         ]
 

@@ -11,10 +11,14 @@
 # waiting for the next header word, a MAGIC is peeked. Opcode TUNNEL is
 # taken here, so those words never become a failed DATA header and never
 # reach the CPU. HELLO and every other idle word are forwarded to the CPU
-# path, which is where HELLO is consumed.
+# path, which is where HELLO is consumed. A register access arrives as
+# its own opcode, so the CPU answers it and a bare 0x77 word stays a
+# normal word.
 #
 # Wire format, logical little-endian uint32, same byte swap as the other
-# headers. One message is a stream of TLPs.
+# headers on the way in. Reply words are swapped again before the link, so
+# the link's swap puts the completion dword on the USB bytes and the host
+# copies them. One message is a stream of TLPs.
 #
 #   opcode 6 TUNNEL  host → FPGA   a = cookie, b = payload words (even)
 #                                  The payload is a stream of PCILeech TLPs:
@@ -47,6 +51,7 @@ from gateware.ft601_link import bswap32
 FT_OP_TUNNEL = 6
 FT_OP_REPLY = 7
 FT_OP_STREAM = 8
+FT_OP_REG = 9
 # Beat words in one opcode 6 message. The TLPs are parsed as they arrive,
 # so this is a cap, not a buffer.
 MAX_TUNNEL = 1 << 20
@@ -853,9 +858,11 @@ class TunnelEngine(Module):
 class Ft601Tunnel(Module):
     """Idle-path steer in front of the disk engine and the CPU link.
 
-    Logical words on every port. ``disk_active`` is the disk engine's own
-    flag, before ``hold`` masks the link grant. While ``hold`` is set the
-    disk pipe stays idle and the reply uses the transmit side.
+    Logical words on the receive ports and on the CPU transmit port.
+    ``disk_active`` is the disk engine's own flag, before ``hold`` masks
+    the link grant. While ``hold`` is set the disk pipe stays idle and the
+    reply uses the transmit side. Reply words are byte-swapped here so the
+    link's own swap cancels and the host copies the USB bytes.
     """
 
     def __init__(self, endpoint, timeout_cycles=1_000_000, peek_timeout=65_536):
@@ -893,11 +900,17 @@ class Ft601Tunnel(Module):
         held = Signal(32)
         held_v = Signal()
         peek_wait = Signal(max=peek_timeout)
+        # Opcode 9: cookie, length, then that many words, all to the CPU.
+        reg_seen = Signal()
+        reg_have_len = Signal()
+        reg_left = Signal(16)
 
         self.comb += [
             self.hold.eq(divert | engine.busy),
             If(engine.tx_valid,
-                self.tx_data.eq(engine.tx_data),
+                # The link swaps every word it sends. Swap first, and the
+                # USB bytes are the completion dword.
+                self.tx_data.eq(bswap32(engine.tx_data)),
                 self.tx_valid.eq(1),
                 engine.tx_ready.eq(self.tx_ready),
                 self.cpu_tx_ready.eq(0),
@@ -920,6 +933,17 @@ class Ft601Tunnel(Module):
                         NextValue(held_v, 0),
                         NextValue(held, self.rx_data),
                         NextState("ENG_MAGIC"),
+                    ).Elif(self.rx_data == FT_OP_REG,
+                        # The whole message goes to the CPU, including while
+                        # the disk is waiting for its next header. A 0x77
+                        # word inside it is payload, not a disk header.
+                        NextValue(divert, 1),
+                        self.rx_ready.eq(1),
+                        NextValue(held_v, 0),
+                        NextValue(held, self.rx_data),
+                        NextValue(reg_seen, 0),
+                        NextValue(reg_have_len, 0),
+                        NextState("CPU_MAGIC"),
                     ).Elif(self.disk_active & ~divert,
                         self.disk_rx_data.eq(held),
                         self.disk_rx_valid.eq(1),
@@ -1004,5 +1028,42 @@ class Ft601Tunnel(Module):
                 NextValue(divert, 0),
                 NextValue(saw_busy, 0),
                 NextState("PASS"),
+            ),
+        )
+        steer.act("CPU_MAGIC",
+            self.cpu_rx_data.eq(FT_MAGIC),
+            self.cpu_rx_valid.eq(1),
+            If(self.cpu_rx_ready,
+                NextState("CPU_OP"),
+            ),
+        )
+        steer.act("CPU_OP",
+            self.cpu_rx_data.eq(held),
+            self.cpu_rx_valid.eq(1),
+            If(self.cpu_rx_ready,
+                NextState("CPU_REST"),
+            ),
+        )
+        steer.act("CPU_REST",
+            self.cpu_rx_data.eq(self.rx_data),
+            self.cpu_rx_valid.eq(self.rx_valid),
+            self.rx_ready.eq(self.cpu_rx_ready),
+            If(self.rx_valid & self.cpu_rx_ready,
+                If(~reg_have_len,
+                    If(~reg_seen,
+                        NextValue(reg_seen, 1),
+                    ).Elif(self.rx_data == 0,
+                        NextValue(divert, 0),
+                        NextState("PASS"),
+                    ).Else(
+                        NextValue(reg_have_len, 1),
+                        NextValue(reg_left, self.rx_data[0:16]),
+                    ),
+                ).Elif(reg_left == 1,
+                    NextValue(divert, 0),
+                    NextState("PASS"),
+                ).Else(
+                    NextValue(reg_left, reg_left - 1),
+                ),
             ),
         )

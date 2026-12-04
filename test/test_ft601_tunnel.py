@@ -58,6 +58,16 @@ def _send(dut, words):
         yield
 
 
+def _to_link(words):
+    """Byte order handed to the link. The link swaps it back to the dword."""
+    out = []
+    for word in words:
+        word &= 0xFFFFFFFF
+        out.append(((word & 0xFF) << 24) | (((word >> 8) & 0xFF) << 16) |
+                    (((word >> 16) & 0xFF) << 8) | (word >> 24))
+    return out
+
+
 def _beats(valid, ready, data, into, cycles):
     """Every cycle both valid and ready are high is one accepted word."""
     for _ in range(cycles):
@@ -136,7 +146,7 @@ class TestFt601Tunnel(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [0x1000])
-        self.assertEqual(tx, [0xA0, 0xA1, FT_MAGIC, FT_OP_REPLY, 0x11, 0])
+        self.assertEqual(tx, _to_link([0xA0, 0xA1, FT_MAGIC, FT_OP_REPLY, 0x11, 0]))
 
     def test_write_is_posted(self):
         dut = self.dut
@@ -166,7 +176,7 @@ class TestFt601Tunnel(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [(0x2000, 0x11223344)])
-        self.assertEqual(tx, [FT_MAGIC, FT_OP_REPLY, 0x22, 0])
+        self.assertEqual(tx, _to_link([FT_MAGIC, FT_OP_REPLY, 0x22, 0]))
 
     def test_two_reads_are_one_message(self):
         dut = self.dut
@@ -208,7 +218,7 @@ class TestFt601Tunnel(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [0x1000, 0x2000])
-        self.assertEqual(tx, [0x10, 0x11, FT_MAGIC, FT_OP_REPLY, 0x77, 0])
+        self.assertEqual(tx, _to_link([0x10, 0x11, FT_MAGIC, FT_OP_REPLY, 0x77, 0]))
 
     def test_four_reads_are_in_flight_before_any_completion(self):
         dut = self.dut
@@ -264,8 +274,8 @@ class TestFt601Tunnel(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [(0x1000, 1), (0x1008, 1), (0x1010, 1), (0x1018, 1)])
-        self.assertEqual(tx[:4], [0x1000, 0x1008, 0x1010, 0x1018])
-        self.assertEqual(tx[4:], [FT_MAGIC, FT_OP_REPLY, 0x81, 0])
+        self.assertEqual(tx[:4], _to_link([0x1000, 0x1008, 0x1010, 0x1018]))
+        self.assertEqual(tx[4:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x81, 0]))
 
     def test_one_read_is_one_32_dword_request(self):
         dut = self.dut
@@ -317,8 +327,8 @@ class TestFt601Tunnel(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [(0x2000, 32)])
-        self.assertEqual(tx[:32], list(range(0x2000 >> 2, (0x2000 >> 2) + 32)))
-        self.assertEqual(tx[32:], [FT_MAGIC, FT_OP_REPLY, 0x82, 0])
+        self.assertEqual(tx[:32], _to_link(range(0x2000 >> 2, (0x2000 >> 2) + 32)))
+        self.assertEqual(tx[32:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x82, 0]))
 
     def test_read_splits_at_the_page_and_an_odd_dword(self):
         dut = self.dut
@@ -386,6 +396,35 @@ class TestFt601Tunnel(unittest.TestCase):
             (0x1004, 1), (0x1008, 2), (0x1010, 1),
         ])
 
+    def test_register_opcode_reaches_the_cpu_during_a_disk_hunt(self):
+        dut = self.dut
+        # Opcode 9 carries the raw register pair, including the 0x77 word.
+        msg = [FT_MAGIC, 9, 0x42, 2, 0x00000000, 0x00001377]
+        cpu = []
+        disk = []
+
+        def host():
+            yield dut.disk_active.eq(1)
+            yield dut.disk_at_header.eq(1)
+            yield dut.disk_rx_ready.eq(1)
+            yield dut.cpu_rx_ready.eq(1)
+            yield dut.tx_ready.eq(1)
+            yield from _send(dut, msg)
+            for _ in range(40):
+                yield
+
+        def watch():
+            for _ in range(400):
+                if (yield dut.cpu_rx_valid) and (yield dut.cpu_rx_ready):
+                    cpu.append((yield dut.cpu_rx_data))
+                if (yield dut.disk_rx_valid) and (yield dut.disk_rx_ready):
+                    disk.append((yield dut.disk_rx_data))
+                yield
+
+        _run(dut, [host(), watch()])
+        self.assertEqual(cpu, msg)
+        self.assertEqual(disk, [])
+
     def test_disk_header_is_not_stolen(self):
         dut = self.dut
         disk = []
@@ -449,7 +488,7 @@ class TestFt601Tunnel(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(disk, [])
-        self.assertEqual(tx, [0x55, FT_MAGIC, FT_OP_REPLY, 0x33, 0])
+        self.assertEqual(tx, _to_link([0x55, FT_MAGIC, FT_OP_REPLY, 0x33, 0]))
 
 
 class _Phy(Module):
@@ -459,8 +498,8 @@ class _Phy(Module):
 
 
 class TestTunnelOnTheLink(unittest.TestCase):
-    def test_swapped_wire_words_come_back_swapped(self):
-        """The SoC wiring: the link swaps, the steer owns the idle pipe."""
+    def test_completion_bytes_are_the_dword(self):
+        """The steer swaps, the link swaps back, and the PHY word is the dword."""
         phy = _Phy()
         link = FT601CpuLink(phy)
         ep = _MockEndpoint()
@@ -521,8 +560,7 @@ class TestTunnelOnTheLink(unittest.TestCase):
         def watch():
             for _ in range(2000):
                 if (yield phy.sink.valid) and (yield phy.sink.ready):
-                    raw = yield phy.sink.data
-                    tx.append(int.from_bytes(raw.to_bytes(4, "little"), "big"))
+                    tx.append((yield phy.sink.data))
                 yield
 
         run_simulation(top, [host(), pcie(), watch()])
@@ -595,10 +633,10 @@ class TestStreamRead(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [(0x1FF8, 2), (0x2000, 2)])
-        self.assertEqual(tx, [
+        self.assertEqual(tx, _to_link([
             0xA00007FE, 0xA00007FF, 0xA0000800, 0xA0000801,
             FT_MAGIC, FT_OP_REPLY, 0x44, 0,
-        ])
+        ]))
 
     def test_stream_one_32_dword_read(self):
         ep = _MockEndpoint()
@@ -658,8 +696,8 @@ class TestStreamRead(unittest.TestCase):
 
         _run(dut, [host(), pcie(), watch()])
         self.assertEqual(seen, [(0x1000, 32)])
-        self.assertEqual(tx[:32], [(0x1000 >> 2) + i for i in range(32)])
-        self.assertEqual(tx[32:], [FT_MAGIC, FT_OP_REPLY, 0x45, 0])
+        self.assertEqual(tx[:32], _to_link((0x1000 >> 2) + i for i in range(32)))
+        self.assertEqual(tx[32:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x45, 0]))
 
 
 if __name__ == "__main__":

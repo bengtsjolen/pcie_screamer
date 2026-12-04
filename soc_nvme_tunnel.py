@@ -49,6 +49,7 @@ class SoCNVMeTunnel(SoCNVMeSquirrel):
             cpu_link.dma_rx_ready.eq(disk_dma.usb_rx_ready),
             disk_dma.requester_id.eq(pcie_phy.id),
             tunnel.requester_id.eq(pcie_phy.id),
+            cpu_link.pcie_id.eq(pcie_phy.id),
             tunnel.disk_active.eq(disk_dma.active),
             tunnel.disk_at_header.eq(disk_dma.at_header),
             tunnel.rx_data.eq(cpu_link.ext_rx_data),

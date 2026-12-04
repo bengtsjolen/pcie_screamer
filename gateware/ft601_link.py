@@ -34,6 +34,11 @@ class FT601CpuLink(Module, AutoCSR):
             CSRField("tx_ready", size=1, description="A tx write will be accepted."),
             CSRField("rx_valid", size=1, description="rx holds a word."),
         ])
+        # Bus, device and function, as the PCIe hard IP reports them.
+        # Firmware reads this for a config-space register reply.
+        self.pcie_id = Signal(16)
+        self.req_id = CSRStatus(16, description="PCIe requester id.")
+        self.comb += self.req_id.status.eq(self.pcie_id)
 
         # The disk DMA owns the pipes while a read is in flight. Its valid
         # stays high until ready, which a one-cycle CSR strobe does not: that

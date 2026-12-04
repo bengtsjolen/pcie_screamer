@@ -28,6 +28,19 @@ Wire format, both directions, little-endian uint32 words. A message is a
     8 STREAM host → FPGA   a = cookie,      b = dword count, then address
                          low and address high. The FPGA sends b data dwords
                          and then a REPLY whose dword count is 0.
+    9 REG    host → FPGA   a = cookie,      b = payload words, then the
+                         logical words of one or more PCILeech command or
+                         config frames. The CPU answers with REPLY, one
+                         dword per read. ``--udpraw PORT`` takes the raw
+                         FT601 bytes of those frames, sends this opcode,
+                         and writes the reply back as FT601 read records.
+                         A memory read is opcode 6 instead. Its
+                         completions are sent as TLPs: status nibble
+                         0 marks a dword, with FIRST and LAST set on
+                         the ends, which is what LeechCore assembles.
+                         The inactivity-timer arm that every read sends
+                         is not answered: a marker of its own is what
+                         the next read returns on, before the completions.
 
 TUNNEL is one PCILeech TLP, sent only while no disk burst is outstanding.
 Each PCILeech beat is a data dword followed by a flags dword: 0x77 in bits
@@ -78,6 +91,7 @@ Usage:
     software/nvme_ft601_server.py disk.img
     software/nvme_ft601_server.py --load disk.img
     software/nvme_ft601_server.py --udp6 7786 --udp8 7788 disk.img
+    software/nvme_ft601_server.py --udpraw 28474 disk.img
 """
 
 import argparse
@@ -101,6 +115,7 @@ OP_END = 5
 OP_TUNNEL = 6
 OP_REPLY = 7
 OP_STREAM = 8
+OP_REG = 9
 # Beat words, not TLPs. A message holds as many TLPs as fit in this.
 TUNNEL_MAX_WORDS = 1 << 20
 STREAM_MAX_DWORDS = 4 << 20
@@ -371,6 +386,372 @@ def pack_tunnel(cookie, words):
     return HEADER.pack(MAGIC, OP_TUNNEL, cookie & 0xFFFFFFFF, len(words)) + body
 
 
+def register_frames(data):
+    """Command and config frames inside one raw FT601 datagram.
+
+    ``None`` when anything in the datagram is not a pad or one of those
+    frames. Each frame is ``(lo, hi)`` in the logical order firmware sees,
+    flags word second, with ``0x77`` in bits 7:0.
+    """
+    if len(data) < 8 or len(data) % 4:
+        return None
+    words = array.array("I")
+    words.frombytes(data)
+    words.byteswap()
+    frames = []
+    i = 0
+    n = len(words)
+    while i < n:
+        if words[i] in (_PAD_A, _PAD_B):
+            i += 1
+            continue
+        if i + 1 >= n:
+            return None
+        lo, hi = int(words[i]), int(words[i + 1])
+        if (hi & 0xFF) != 0x77 or ((hi >> 8) & 3) not in (1, 3):
+            return None
+        frames.append((lo, hi))
+        i += 2
+    if not frames or len(frames) > 32:
+        return None
+    return frames
+
+
+def pack_reg(cookie, frames):
+    """REG message. `frames` are ``(lo, hi)`` logical words."""
+    words = []
+    for lo, hi in frames:
+        words.extend((lo & 0xFFFFFFFF, hi & 0xFFFFFFFF))
+    body = struct.pack(f"<{len(words)}I", *words)
+    return HEADER.pack(MAGIC, OP_REG, cookie & 0xFFFFFFFF, len(words)) + body
+
+
+def logical_to_wire(words):
+    """FT601 bytes for logical reply words. The first USB byte is bits 31:24."""
+    return b"".join((w & 0xFFFFFFFF).to_bytes(4, "big") for w in words)
+
+
+# LeechCore stops an FT_ReadPipe when the last 32 bytes begin with these.
+_FT_MARKER = struct.pack("<II", 0xEFFFFFF3, 0xDECEFFFF) + b"\x00" * 24
+# Sent at the start of every FT_ReadPipe. It arms a timer on a real
+# FT601; it is not a register the host reads back. Answering it leaves
+# a marker in the socket, and the next read returns on that marker
+# with no completions behind it.
+_INACTIVITY_ARM = bytes.fromhex("0100010080022377")
+# A tunnel read that makes no progress for this long is abandoned, so
+# one PCIe completion that never arrives cannot stop the next connect.
+_STREAM_STALL = 1.0
+# One record is 32 bytes. A datagram stays under the UDP maximum and
+# on a record boundary, so a split cannot cut a record in half.
+_FT_UDP_BYTES = 2046 * 32
+# The tunnel accepts at most this many dwords in one read TLP.
+_TLP_CHUNK = 32
+
+
+def _bswap32(word):
+    return struct.unpack(">I", struct.pack("<I", word & 0xFFFFFFFF))[0]
+
+
+def _byteswap_inplace(words):
+    """Byte-swap each word. ``array.array`` swaps in place."""
+    if isinstance(words, array.array):
+        words.byteswap()
+        return
+    for i, word in enumerate(words):
+        words[i] = _bswap32(word)
+
+
+def _is_inactivity_arm(data):
+    """True for the FT_ReadPipe inactivity-timer write, pads included."""
+    if len(data) < 8 or len(data) % 4:
+        return False
+    words = array.array("I")
+    words.frombytes(data)
+    kept = [int(word) for word in words if word not in (0x55556666, 0x66665555)]
+    return len(kept) == 2 and struct.pack("<II", *kept) == _INACTIVITY_ARM
+
+
+def ft601_config_reply(words, nibbles):
+    """FT_ReadPipe bytes for one register reply.
+
+    A record is 32 bytes. The first dword has ``0xE`` in the top nibble and
+    one nibble per data dword, equal to the frame type LeechCore matched
+    (3 for core, 1 for config). The data dwords are the firmware words in
+    FT601 byte order, at most seven per record. The datagram ends with the
+    inactivity marker so the read returns. A write has no data dword and is
+    the marker alone: an empty datagram makes ``recvfrom`` return 0, and
+    that aborts the read before the register data is seen.
+    """
+    wire = logical_to_wire(words)
+    blob = bytearray()
+    for i in range(0, len(nibbles), 7):
+        group = nibbles[i:i + 7]
+        status = 0xE0000000
+        for k, nibble in enumerate(group):
+            status |= (nibble & 0xF) << (4 * k)
+        rec = struct.pack("<I", status) + wire[i * 4:(i + len(group)) * 4]
+        blob += rec + b"\x00" * (32 - len(rec))
+    blob += _FT_MARKER
+    return bytes(blob)
+
+
+def _split_read(addr, length):
+    """(dword offset, dword count) pieces a memory read is sent as.
+
+    The tunnel takes at most 32 dwords, an even count when that is more
+    than one, and stops at a 4 KiB boundary. A PCIe length of 0 means
+    1024 dwords, which is a whole page.
+    """
+    pieces = []
+    done = 0
+    while done < length:
+        room = 1024 - ((addr >> 2) & 0x3FF)
+        n = min(_TLP_CHUNK, length - done, room)
+        if n > 1 and n & 1:
+            n -= 1
+        pieces.append((done, n))
+        done += n
+        addr += n * 4
+    return pieces
+
+
+def memory_request(data):
+    """Turn one raw FT601 datagram into an opcode 6 command.
+
+    ``None`` when the datagram is not pads, loopback beats, and memory
+    TLPs. Otherwise ``(beats, reads)``. ``beats`` is what the tunnel
+    consumes. ``reads`` is one ``(tag, lower_address, dwords, bytecount)``
+    for every completion TLP to send back, in the order the data comes.
+    A loopback or resync datagram has neither. A read longer than the
+    tunnel allows is several beats and several completions, with the
+    byte count counting down the way a split PCIe completion does.
+    """
+    if len(data) < 8 or len(data) % 4:
+        return None
+    words = array.array("I")
+    words.frombytes(data)
+    tlps = []
+    cur = []
+    i = 0
+    n = len(words)
+    while i < n:
+        word = int(words[i])
+        if word in (0x55556666, 0x66665555):
+            i += 1
+            continue
+        if i + 1 >= n:
+            return None
+        flags = int(words[i + 1])
+        if (flags >> 24) != 0x77:
+            return None
+        kind = (flags >> 16) & 3
+        i += 2
+        if kind == 2:
+            continue
+        if kind != 0:
+            return None
+        cur.append(word)
+        if flags & (1 << 18):
+            tlps.append(cur)
+            cur = []
+    if cur:
+        return None
+    fast = _fast_page_request(tlps)
+    if fast is not None:
+        beats, reads = fast
+        if len(beats) > TUNNEL_MAX_WORDS:
+            return None
+        return beats, reads
+    beats = []
+    reads = []
+    for dwords in tlps:
+        if len(dwords) < 3:
+            return None
+        ftype, length = _tlp_fields(dwords[0])
+        if length == 0:
+            length = 1024
+        if ftype not in (0x00, 0x20, 0x40, 0x60) or length > 1024:
+            return None
+        wide = ftype in (0x20, 0x60)
+        write = ftype in (0x40, 0x60)
+        hdr = 4 if wide else 3
+        if len(dwords) != hdr + (length if write else 0):
+            return None
+        if wide:
+            addr = (_bswap32(dwords[2]) << 32) | _bswap32(dwords[3])
+        else:
+            addr = _bswap32(dwords[2])
+        if addr & 3:
+            return None
+        if write:
+            payload = dwords[hdr:]
+            for done, count in _split_read(addr, length):
+                beats.extend(pcileech_beats(tlp_mwr(addr + done * 4, payload[done:done + count])))
+            continue
+        tag = (dwords[1] >> 16) & 0xFF
+        for done, count in _split_read(addr, length):
+            piece = addr + done * 4
+            beats.extend(pcileech_beats(tlp_mrd(piece, count)))
+            reads.append((tag, piece & 0x7F, count, length * 4 - done * 4))
+    if len(beats) > TUNNEL_MAX_WORDS:
+        return None
+    return beats, reads
+
+
+def _fast_page_request(tlps):
+    """Beats and completions for a batch of whole-page memory reads.
+
+    ``None`` when any TLP is not a 4 KiB read on a page boundary. That is
+    the shape of a LeechCore dump, and building it as one array is what
+    keeps a 28-page batch from spending longer in Python than on the FPGA.
+    """
+    if not tlps:
+        return [], []
+    pages = []
+    for dwords in tlps:
+        if len(dwords) < 3:
+            return None
+        ftype, length = _tlp_fields(dwords[0])
+        if length == 0:
+            length = 1024
+        wide = ftype == 0x20
+        if ftype not in (0x00, 0x20) or length != 1024 or len(dwords) != (4 if wide else 3):
+            return None
+        if wide:
+            addr = (_bswap32(dwords[2]) << 32) | _bswap32(dwords[3])
+        else:
+            addr = _bswap32(dwords[2])
+        if addr & 0xFFF:
+            return None
+        pages.append((addr, (dwords[1] >> 16) & 0xFF, wide))
+    step = 0
+    for _addr, _tag, wide in pages:
+        step += 32 * (8 if wide else 6)
+    beats = array.array("I", [0]) * step
+    length_64 = _tlp_len(0x20, 32)
+    length_32 = _tlp_len(0x00, 32)
+    o = 0
+    reads = []
+    for addr, tag, wide in pages:
+        hi = _tlp_addr(addr >> 32) if wide else 0
+        lo = addr & 0xFFFFFFFF
+        kind = length_64 if wide else length_32
+        for i in range(32):
+            beats[o] = kind
+            beats[o + 1] = 0x77000000
+            beats[o + 2] = 0xFF000000
+            beats[o + 3] = 0x77000000
+            if wide:
+                beats[o + 4] = hi
+                beats[o + 5] = 0x77000000
+                beats[o + 6] = _tlp_addr(lo + i * 128)
+                beats[o + 7] = 0x77040000
+                o += 8
+            else:
+                beats[o + 4] = _tlp_addr(lo + i * 128)
+                beats[o + 5] = 0x77040000
+                o += 6
+            reads.append((tag, 0, 32, 4096 - i * 128))
+    return beats, reads
+
+
+# A 32-dword completion is five records. These bytes do not change from
+# one to the next, so a dump does not pack them a dword at a time.
+_REC_MIDDLE = struct.pack("<I", 0xE0000000)
+_REC_LAST = struct.pack("<I", 0xE4000000)
+_REC_FIRST = struct.pack("<I", 0xE0000008)
+_CPL32_H0 = struct.pack("<I", _bswap32((0x4A << 24) | 32))
+
+
+def _reply_32(reads, payload):
+    """FT601 bytes for completions of exactly 32 dwords each.
+
+    ``payload`` is the little-endian dwords, 128 bytes per completion.
+    The pieces of every record go on one list and are joined once. A chain
+    of ``+`` copies the growing record at each step, then the join copies
+    it again.
+    """
+    parts = []
+    sp = 0
+    for tag, lower, _nwords, bytecount in reads:
+        h1 = struct.pack("<I", _bswap32(bytecount & 0xFFF))
+        h2 = struct.pack("<I", _bswap32(((tag & 0xFF) << 8) | (lower & 0x7F)))
+        parts += (
+            _REC_FIRST, _CPL32_H0, h1, h2, payload[sp:sp + 16],
+            _REC_MIDDLE, payload[sp + 16:sp + 44],
+            _REC_MIDDLE, payload[sp + 44:sp + 72],
+            _REC_MIDDLE, payload[sp + 72:sp + 100],
+            _REC_LAST, payload[sp + 100:sp + 128],
+        )
+        sp += 128
+    parts.append(_FT_MARKER)
+    return b"".join(parts)
+
+
+def ft601_memory_reply(reads, data, ok=True):
+    """FT_ReadPipe bytes for memory completions.
+
+    Each completion is a three-dword header and its payload. The status
+    nibble is 0 for a TLP dword, with bit 3 set on the first dword and
+    bit 2 set on the last. LeechCore ignores any other nibble, including
+    the inactivity marker this ends with. ``ok`` false is a completion
+    without data and with unsupported-request status, so a rejected read
+    does not look like a timeout.
+    """
+    if ok and reads and all(nwords == 32 for _tag, _lower, nwords, _count in reads):
+        need = 32 * len(reads)
+        if isinstance(data, array.array) and len(data) >= need:
+            return _reply_32(reads, data[:need].tobytes())
+        if not isinstance(data, array.array) and len(data) >= need:
+            return _reply_32(reads, struct.pack(f"<{need}I", *list(data)[:need]))
+    data = list(data)
+    pos = 0
+    dwords = []
+    nibbles = []
+    for tag, lower, nwords, bytecount in reads:
+        if ok:
+            chunk = data[pos:pos + nwords]
+            pos += nwords
+            if len(chunk) < nwords:
+                chunk += [0] * (nwords - len(chunk))
+            header = _cpl_header(0x4A, tag, lower, nwords, bytecount, 0)
+            body = header + chunk
+        else:
+            body = _cpl_header(0x0A, tag, lower, 0, bytecount, 1)
+        for index, word in enumerate(body):
+            flag = 0
+            if index == 0:
+                flag |= 0x8
+            if index == len(body) - 1:
+                flag |= 0x4
+            dwords.append(word & 0xFFFFFFFF)
+            nibbles.append(flag)
+    return _ft601_records(dwords, nibbles) + _FT_MARKER
+
+
+def _cpl_header(fmt, tag, lower, nwords, bytecount, status):
+    """Three dwords as LeechCore stores them before it swaps them back."""
+    native = (
+        ((fmt & 0xFF) << 24) | (nwords & 0x3FF),
+        ((status & 7) << 13) | (bytecount & 0xFFF),
+        ((tag & 0xFF) << 8) | (lower & 0x7F),
+    )
+    return [_bswap32(word) for word in native]
+
+
+def _ft601_records(dwords, nibbles):
+    blob = bytearray()
+    for i in range(0, len(dwords), 7):
+        group_d = dwords[i:i + 7]
+        group_n = nibbles[i:i + 7]
+        status = 0xE0000000
+        for k, nibble in enumerate(group_n):
+            status |= (nibble & 0xF) << (4 * k)
+        rec = struct.pack("<I", status) + struct.pack(f"<{len(group_d)}I", *group_d)
+        blob += rec + b"\x00" * (32 - len(rec))
+    return bytes(blob)
+
+
 def pack_stream(cookie, addr, dwords):
     """STREAM message. One read of `dwords` at a linear physical `addr`."""
     if dwords < 2 or dwords > STREAM_MAX_DWORDS or dwords & 1:
@@ -432,15 +813,21 @@ def parse_header(blob):
     return op, a, b
 
 
-def wire_to_words(raw):
+def wire_to_words(raw, link_swapped=True):
     """Logical words of an IN transfer, with the idle filler removed.
 
     A buffer with no filler comes back as an array, so a long stream is not
     copied into a Python list one word at a time.
+
+    Disk and CPU words are swapped only by the link, and this undoes that.
+    A tunnel reply is swapped in the FPGA as well, so the link puts the
+    dword's own bytes on the USB pipe. Pass ``link_swapped=False`` and the
+    bytes are copied.
     """
     words = array.array("I")
     words.frombytes(raw)
-    words.byteswap()
+    if link_swapped:
+        words.byteswap()
     blob = words.tobytes()
     if _PAD_A_BYTES not in blob and _PAD_B_BYTES not in blob:
         return words
@@ -567,11 +954,11 @@ class _Ft601:
             return False
         return True
 
-    def read_words(self, timeout):
+    def read_words(self, timeout, link_swapped=True):
         """One IN transfer as logical words. Empty if the pipe is quiet."""
         buf = ctypes.create_string_buffer(16384)
         got = self._xfer("FT_ReadPipe", PIPE_IN, buf)
-        return wire_to_words(got[:len(got) - (len(got) % 4)])
+        return wire_to_words(got[:len(got) - (len(got) % 4)], link_swapped)
 
     def close(self):
         self.lib.FT_Close.argtypes = [ctypes.c_void_p]
@@ -743,7 +1130,7 @@ class _LibusbFt601:
         """Drop an IN session so a following OUT is not stuck behind it."""
         self._session(0, 0)
 
-    def read_words(self, timeout):
+    def read_words(self, timeout, link_swapped=True):
         """One IN transfer as logical words. Empty on timeout or filler only.
 
         The session has to be armed again for every transfer: the chip ends
@@ -755,7 +1142,8 @@ class _LibusbFt601:
         rc, got = self._bulk(self.EP_IN, self._in, len(self._in), timeout)
         if rc == self.ERROR_TIMEOUT or got < 4:
             return []
-        return wire_to_words(ctypes.string_at(self._in, got - (got % 4)))
+        return wire_to_words(ctypes.string_at(self._in, got - (got % 4)),
+                             link_swapped)
 
     def _pump(self, seconds):
         seconds = max(0.0, seconds)
@@ -846,7 +1234,7 @@ class _LibusbFt601:
             self._order.append(i)
         return True
 
-    def _take_primed(self, timeout):
+    def _take_primed(self, timeout, link_swapped=True):
         slot = self._order[0]
         deadline = time.monotonic() + timeout / 1000
         while self._result[slot] is None:
@@ -877,16 +1265,16 @@ class _LibusbFt601:
             while any(self._inflight) and time.monotonic() < deadline:
                 self._pump(0.02)
             self._abort_in()
-        return wire_to_words(raw) if raw else []
+        return wire_to_words(raw, link_swapped) if raw else []
 
-    def read_continued(self, timeout, session):
+    def read_continued(self, timeout, session, link_swapped=True):
         """Keep one IN session open and return the next chunk of words.
 
         A short packet ends the session. The caller arms the next one by
         calling again. Idle filler words are removed.
         """
         if self._order:
-            return self._take_primed(timeout)
+            return self._take_primed(timeout, link_swapped)
         if not self._in_open:
             length = max(int(session), self.SESSION_LEN)
             # Same ceiling as the primed session, so the rest of a reply
@@ -908,7 +1296,8 @@ class _LibusbFt601:
         # to arm a new one; waiting out the timeout instead costs the gap.
         if got < n or self._in_left <= 0:
             self._in_open = False
-        return wire_to_words(ctypes.string_at(self._stream, got - (got % 4)))
+        return wire_to_words(ctypes.string_at(self._stream, got - (got % 4)),
+                             link_swapped)
 
     def end_read(self):
         """Abort an IN session so the next OUT is not stuck behind it."""
@@ -932,7 +1321,8 @@ class _LibusbFt601:
         for _ in range(8):
             if not self._order or self._result[self._order[0]] is None:
                 break
-            words.extend(self._take_primed(1))
+            # write_fed drains a tunnel reply. Those bytes are already the dword.
+            words.extend(self._take_primed(1, link_swapped=False))
             self._pump(0)
         return words
 
@@ -1065,7 +1455,7 @@ class TunnelHub:
     ``--udp6`` and ``--udp8`` are the same two opcodes on their own datagrams.
     """
 
-    def __init__(self, tcp=None, udp6=None, udp8=None):
+    def __init__(self, tcp=None, udp6=None, udp8=None, udpraw=None):
         self.sock = None
         if tcp is not None:
             host, port = tcp.rsplit(":", 1)
@@ -1078,15 +1468,21 @@ class TunnelHub:
             print(f"tunnel listening on {host}:{port}", flush=True)
         self.udp6 = _udp_socket(udp6, "opcode 6") if udp6 else None
         self.udp8 = _udp_socket(udp8, "opcode 8") if udp8 else None
+        self.udpraw = _udp_socket(udpraw, "raw registers") if udpraw else None
         self.client = None
         self.buf = b""
         self.pending = None
         self.pending_stream = None
+        self.pending_reg = None
+        self.reg_nibbles = []
+        self.raw_reads = None
+        self._cookie = 1
         self.stream = None
         self.waiting = None
+        self.waiting_since = None
         self.quiet_since = None
-        # ("tcp", None) or ("udp6"|"udp8", address). Saved onto the stream
-        # so the next datagram can be queued while this reply is still on USB.
+        # ("tcp", None), ("udp6"|"udp8"|"udpraw", address). Saved onto the
+        # in-flight reply so the next datagram cannot redirect it.
         self.reply_to = ("tcp", None)
 
     def close(self):
@@ -1095,7 +1491,7 @@ class TunnelHub:
             self.client = None
         if self.sock is not None:
             self.sock.close()
-        for sock in (self.udp6, self.udp8):
+        for sock in (self.udp6, self.udp8, self.udpraw):
             if sock is not None:
                 sock.close()
 
@@ -1176,9 +1572,12 @@ class TunnelHub:
     def _read_udp(self):
         """Take one datagram when no request is already queued."""
         if (self.pending is not None or self.pending_stream is not None
+                or self.pending_reg is not None
                 or self.stream is not None or self.waiting is not None):
             return
-        for take, sock in ((self._take_udp6, self.udp6), (self._take_udp8, self.udp8)):
+        for take, sock in ((self._take_udp6, self.udp6),
+                           (self._take_udp8, self.udp8),
+                           (self._take_udpraw, self.udpraw)):
             if sock is None:
                 continue
             try:
@@ -1219,6 +1618,28 @@ class TunnelHub:
             self._answer_stream(cookie, ST_BAD, 0, 0)
             return
         self.pending_stream = (cookie, phys, count, self.reply_to)
+
+    def _take_udpraw(self, data, addr):
+        if _is_inactivity_arm(data):
+            return
+        frames = register_frames(data)
+        self.reply_to = ("udpraw", addr)
+        if not frames:
+            got = memory_request(data)
+            if got is None:
+                self._sendto(self.udpraw, b"", addr)
+                return
+            beats, self.raw_reads = got
+            if not beats:
+                self._answer(0, ST_OK, [])
+                return
+            if not isinstance(beats, array.array):
+                beats = array.array("I", beats)
+            self._cookie = (self._cookie + 1) & 0xFFFFFFFF or 1
+            self.pending = (self._cookie, beats, ("udpraw", addr))
+            return
+        self._cookie = (self._cookie + 1) & 0xFFFFFFFF or 1
+        self.pending_reg = (self._cookie, frames, ("udpraw", addr))
 
     def _send_udp6(self, addr, cookie, status, payload):
         if isinstance(payload, array.array):
@@ -1268,8 +1689,18 @@ class TunnelHub:
                 return
             view = view[sent:]
 
+    def _send_raw(self, blob, addr):
+        step = _FT_UDP_BYTES
+        for off in range(0, len(blob), step):
+            self._sendto(self.udpraw, blob[off:off + step], addr)
+
     def _answer(self, cookie, status, payload):
         kind, dest = self.reply_to
+        if kind == "udpraw":
+            reads = self.raw_reads or []
+            self.raw_reads = None
+            self._send_raw(ft601_memory_reply(reads, payload, status == ST_OK), dest)
+            return
         if kind == "udp6":
             self._send_udp6(dest, cookie, status, payload)
             return
@@ -1330,6 +1761,10 @@ class TunnelHub:
         got = pop_reply(words)
         if got is None:
             return
+        # This read was copied, not swapped. The trailer is the last tunnel
+        # word: anything after it is a disk or CPU word, still in link order.
+        if words:
+            _byteswap_inplace(words)
         cookie, status, _payload = got
         if cookie != st["cookie"]:
             status = ST_BAD
@@ -1355,7 +1790,8 @@ class TunnelHub:
         """True once a request is waiting and the disk pipe has nothing in it."""
         if self.waiting is not None or self.stream is not None:
             return False
-        if self.pending is None and self.pending_stream is None:
+        if (self.pending is None and self.pending_stream is None
+                and self.pending_reg is None):
             return False
         if words:
             self.quiet_since = None
@@ -1363,6 +1799,16 @@ class TunnelHub:
         return True
 
     def send(self, dev):
+        if self.pending_reg is not None:
+            cookie, frames, self.reply_to = self.pending_reg
+            # Bit 12 is the read. The type nibble is what the host matches.
+            self.reg_nibbles = [(hi >> 8) & 3 for _lo, hi in frames if (hi >> 12) & 1]
+            dev.write(swap_words(pack_reg(cookie, frames)))
+            self.waiting = cookie
+            self.waiting_since = time.monotonic()
+            self.pending_reg = None
+            self.quiet_since = None
+            return
         if self.pending_stream is not None:
             cookie, addr, count, self.reply_to = self.pending_stream
             prime = getattr(dev, "prime_stream", None)
@@ -1407,12 +1853,50 @@ class TunnelHub:
         self.pending = None
         self.quiet_since = None
 
+    def abort_stream(self):
+        """Answer a tunnel read that stopped producing data, and drop it.
+
+        The host is sitting in FT_ReadPipe until a marker shows up. A
+        completion that never arrives used to leave that read, and every
+        connect after it, waiting on a socket this loop no longer reads.
+        """
+        st = self.stream
+        if st is None:
+            return
+        self.reply_to = st.get("reply_to", self.reply_to)
+        cookie = st["cookie"]
+        print(f"tunnel stalled after {st['got']} of {st['count']} dwords", flush=True)
+        self.stream = None
+        self._answer(cookie, ST_PCIE, [])
+
     def complete(self, cookie, status, payload):
         if self.waiting != cookie:
             return False
         self.waiting = None
+        self.waiting_since = None
+        if self.reply_to[0] == "udpraw":
+            nibbles = self.reg_nibbles
+            self.reg_nibbles = []
+            if status != ST_OK:
+                blob = ft601_config_reply([], [])
+            else:
+                n = min(len(payload), len(nibbles))
+                blob = ft601_config_reply(list(payload)[:n], nibbles[:n])
+            self._sendto(self.udpraw, blob, self.reply_to[1])
+            return True
         self._answer(cookie, status, payload)
         return True
+
+    def expire(self, now):
+        """Drop a register reply that the CPU did not send."""
+        if self.waiting is None or self.waiting_since is None:
+            return
+        if now - self.waiting_since < 0.2:
+            return
+        self.waiting = None
+        self.waiting_since = None
+        if self.reply_to[0] == "udpraw":
+            self._sendto(self.udpraw, b"", self.reply_to[1])
 
     def poll(self):
         self._take_client()
@@ -1450,6 +1934,7 @@ def serve(dev, image, tunnel=None):
         # if the two directions met in the same read. Take it before the
         # disk parser, and again from whatever take_burst steps over.
         if tunnel is not None:
+            tunnel.expire(time.monotonic())
             tunnel.poll()
             if tunnel.stream is not None:
                 tunnel.absorb(words)
@@ -1457,9 +1942,10 @@ def serve(dev, image, tunnel=None):
                     left = tunnel.stream["count"] - tunnel.stream["got"]
                     read = getattr(dev, "read_continued", None)
                     if read is None:
-                        new = dev.read_words(1000)
+                        new = dev.read_words(1000, link_swapped=False)
                     else:
-                        new = read(1000, max(left * 8, 64 * 1024))
+                        new = read(1000, max(left * 8, 64 * 1024),
+                                   link_swapped=False)
                     now = time.monotonic()
                     if new:
                         # Count this chunk in place. Only a short tail, the
@@ -1469,6 +1955,17 @@ def serve(dev, image, tunnel=None):
                             words.extend(new)
                         last_data = now
                     if tunnel.stream is not None:
+                        now = time.monotonic()
+                        st = tunnel.stream
+                        mark = (st["got"], len(words))
+                        if mark != st.get("_mark"):
+                            st["_mark"] = mark
+                            st["_mark_at"] = now
+                        elif now - st["_mark_at"] > _STREAM_STALL:
+                            tunnel.abort_stream()
+                            end = getattr(dev, "end_read", None)
+                            if end is not None:
+                                end()
                         continue
                 end = getattr(dev, "end_read", None)
                 if end is not None:
@@ -1589,11 +2086,13 @@ def main():
                         help="UDP port for opcode 6. Binds 0.0.0.0, or ADDR:PORT")
     parser.add_argument("--udp8", metavar="PORT",
                         help="UDP port for opcode 8. Binds 0.0.0.0, or ADDR:PORT")
+    parser.add_argument("--udpraw", metavar="PORT",
+                        help="UDP port for raw PCILeech register frames. Binds 0.0.0.0, or ADDR:PORT")
     args = parser.parse_args()
     image = load_image(args.image) if args.load else open_image(args.image)
     tunnel = None
-    if args.tunnel or args.udp6 or args.udp8:
-        tunnel = TunnelHub(args.tunnel, args.udp6, args.udp8)
+    if args.tunnel or args.udp6 or args.udp8 or args.udpraw:
+        tunnel = TunnelHub(args.tunnel, args.udp6, args.udp8, args.udpraw)
     dev = None
     reconnect = False
     try:

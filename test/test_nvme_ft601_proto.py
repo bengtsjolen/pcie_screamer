@@ -1,17 +1,149 @@
 """Framing for the FT601 disk server, without the USB device."""
 
 import os
+import struct
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "software"))
 
+from array import array
+
 from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
-                               OP_HELLO, OP_READ, OP_REPLY, ST_OK, _on_wire,
-                               load_image, open_image, pack_data, pack_hello,
-                               pack_replies, pack_tunnel, parse_header,
-                               pcileech_beats, pop_reply, swap_words, take_burst,
-                               tlp_mrd, tlp_mwr, wire_to_words)
+                               OP_HELLO, OP_READ, OP_REG, OP_REPLY, ST_OK, _on_wire,
+                               ft601_config_reply, ft601_memory_reply, load_image,
+                               logical_to_wire, memory_request, _bswap32,
+                               _is_inactivity_arm,
+                               open_image, pack_data,
+                               pack_hello, pack_reg, pack_replies, pack_tunnel,
+                               parse_header, pcileech_beats, pop_reply,
+                               register_frames, swap_words, take_burst,
+                               tlp_mrd, tlp_mwr, wire_to_words, TunnelHub)
+
+
+def _leechcore_mrd(addr, nwords, tag):
+    """Wire bytes of one LeechCore memory read, headers endian-swapped."""
+    if addr >= 1 << 32:
+        native = [(0x20 << 24) | (nwords & 0x3FF),
+                  (0x1600 << 16) | ((tag & 0xFF) << 8) | 0xFF,
+                  (addr >> 32) & 0xFFFFFFFF, addr & 0xFFFFFFFF]
+    else:
+        native = [(0x00 << 24) | (nwords & 0x3FF),
+                  (0x1600 << 16) | ((tag & 0xFF) << 8) | 0xFF,
+                  addr & 0xFFFFFFFF]
+    raw = b""
+    last = len(native) - 1
+    for i, word in enumerate(native):
+        flags = 0x77040000 if i == last else 0x77000000
+        raw += struct.pack("<II", _bswap32(word), flags)
+    return raw
+
+
+def _swapped_header(tlp):
+    """Type, length, tag, lower address and byte count after LeechCore's swap."""
+    dwords = [struct.unpack(">I", tlp[i:i + 4])[0] for i in range(0, 12, 4)]
+    return {
+        "type": (dwords[0] >> 24) & 0xFF,
+        "length": dwords[0] & 0x3FF,
+        "status": (dwords[1] >> 13) & 7,
+        "bytecount": dwords[1] & 0xFFF,
+        "tag": (dwords[2] >> 8) & 0xFF,
+        "lower": dwords[2] & 0x7F,
+    }
+
+
+def _leechcore_tlps(blob):
+    """TLPs a version-4.13 reader would take out of an FT_ReadPipe buffer."""
+    tlps = []
+    current = bytearray()
+    started = False
+    i = 0
+    while i + 32 <= len(blob):
+        if struct.unpack_from("<I", blob, i)[0] == 0x55556666:
+            i += 4
+            continue
+        status = struct.unpack_from("<I", blob, i)[0]
+        if (status & 0xF0000000) != 0xE0000000:
+            i += 4
+            continue
+        for j in range(7):
+            nibble = status & 0x0F
+            word = blob[i + 4 + j * 4:i + 8 + j * 4]
+            status >>= 4
+            if nibble & 0x03:
+                continue
+            if nibble & 0x08:
+                current = bytearray()
+                started = True
+            elif not started:
+                continue
+            current += word
+            if nibble & 0x04:
+                tlps.append(bytes(current))
+                current = bytearray()
+                started = False
+        i += 32
+    return tlps
+
+
+def _page_accepts(tlps, tag, addr, size=0x1000):
+    """True when these completions fill one page the way the scatter callback does."""
+    received = 0
+    for tlp in tlps:
+        if len(tlp) < 12:
+            return False
+        header = _swapped_header(tlp)
+        if header["type"] != 0x4A or header["status"] != 0:
+            return False
+        if (header["tag"] >> 7) != (tag >> 7) or (header["tag"] & 0x7F) != (tag & 0x7F):
+            return False
+        if len(tlp) != (header["length"] << 2) + 12:
+            return False
+        bytecount = header["bytecount"] or 0x1000
+        if bytecount > size:
+            return False
+        offset = size - bytecount
+        count = header["length"] << 2
+        if offset != received or not count or count > bytecount:
+            return False
+        if header["lower"] != ((addr + offset) & 0x7F):
+            return False
+        received += count
+    return received == size
+
+
+def _leechcore_config_bytes(blob, base, count, flags):
+    """The bytes DeviceFPGA_Session_ParseConfigReply would keep."""
+    staged = [None] * count
+    i = 0
+    while i + 32 <= len(blob):
+        while i + 4 <= len(blob) and struct.unpack_from("<I", blob, i)[0] == 0x55556666:
+            i += 4
+        if i + 32 > len(blob):
+            break
+        status = struct.unpack_from("<I", blob, i)[0]
+        if (status & 0xF0000000) == 0xE0000000:
+            for j in range(7):
+                match = (status & 0x0F) == (flags & 0x03)
+                data = struct.unpack_from("<I", blob, i + 4 + j * 4)[0]
+                status >>= 4
+                if not match:
+                    continue
+                addr = struct.unpack("<H", struct.pack(">H", data & 0xFFFF))[0]
+                addr = (addr - ((flags & 0xC000) + base)) & 0xFFFF
+                if addr == 0xFFFF:
+                    staged[0] = (data >> 24) & 0xFF
+                    continue
+                if addr >= count:
+                    continue
+                staged[addr] = (data >> 16) & 0xFF
+                if addr < count - 1:
+                    staged[addr + 1] = (data >> 24) & 0xFF
+        i += 32
+    if any(b is None for b in staged):
+        raise AssertionError(staged)
+    return bytes(staged)
 
 
 class TestFt601Protocol(unittest.TestCase):
@@ -54,6 +186,33 @@ class TestFt601Protocol(unittest.TestCase):
         raw = filler + _on_wire(logical) + filler * 3
         self.assertEqual(wire_to_words(raw), [MAGIC, OP_READ, 7, 4])
         self.assertEqual(wire_to_words(filler * 5), [])
+        # Tunnel replies are already the dword: the FPGA swap and the link
+        # swap cancel. Filler is still dropped.
+        copied = struct.pack("<I", 0x0032A067)
+        self.assertEqual(list(wire_to_words(copied, link_swapped=False)),
+                         [0x0032A067])
+        self.assertEqual(wire_to_words(filler + copied, link_swapped=False),
+                         [0x0032A067])
+
+    def test_bytes_after_a_tunnel_reply_are_put_back_in_link_order(self):
+        hub = TunnelHub()
+        hub.reply_to = ("tcp", None)
+        hub.stream = {"cookie": 7, "count": 1, "got": 0, "first": 0,
+                      "keep": array("I"), "t0": time.perf_counter(),
+                      "reply_to": ("tcp", None)}
+        # One copied completion dword, the trailer, then a disk word as the
+        # link left it. The disk word has to come out logical.
+        disk = 0x11111111
+        words = [0x0032A067, MAGIC, OP_REPLY, 7, 0, _bswap32(disk)]
+        hub.absorb(words)
+        self.assertIsNone(hub.stream)
+        self.assertEqual(list(words), [disk])
+
+        hub.stream = {"cookie": 7, "count": 1, "got": 0, "first": 0,
+                      "keep": None, "t0": 0, "reply_to": ("tcp", None)}
+        partial = [0x0032A067, MAGIC, OP_REPLY]
+        hub.absorb(partial)
+        self.assertEqual(partial, [MAGIC, OP_REPLY])
 
     def test_burst_is_taken_only_once_end_has_arrived(self):
         words = [MAGIC, OP_READ, 8, 4, MAGIC, OP_READ, 12, 4]
@@ -212,6 +371,89 @@ class TestFt601Protocol(unittest.TestCase):
         self.assertEqual(take_burst(words, replies=found), [(3, 1)])
         self.assertEqual(found, [(7, 0, [0x10, 0x20])])
         self.assertEqual(words, [])
+
+    def test_raw_register_datagram_becomes_opcode_9(self):
+        # Pads, then a core read of address 0. Wire bytes, FT601 order.
+        raw = bytes([0x66, 0x66, 0x55, 0x55,
+                     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x77])
+        frames = register_frames(raw)
+        self.assertEqual(frames, [(0x00000000, 0x00001377)])
+        blob = pack_reg(0x42, frames)
+        op, cookie, nwords = parse_header(blob)
+        self.assertEqual((op, cookie, nwords), (OP_REG, 0x42, 2))
+        # The reply word firmware sends for that read, back on the raw pipe.
+        self.assertEqual(logical_to_wire([0x0000AB89]), bytes([0x00, 0x00, 0xAB, 0x89]))
+        self.assertIsNone(register_frames(bytes(8)))
+
+    def test_register_reply_is_the_record_leechcore_parses(self):
+        # Identity read: version at byte 0x08 and device id at byte 0x0A.
+        blob = ft601_config_reply([0x0008040E, 0x000A0500], [3, 3])
+        self.assertEqual(struct.unpack_from("<I", blob)[0], 0xE0000033)
+        self.assertEqual(struct.unpack_from("<II", blob, 32), (0xEFFFFFF3, 0xDECEFFFF))
+        got = _leechcore_config_bytes(blob, 0x0008, 3, 0x0003)
+        self.assertEqual(list(got), [0x04, 0x0E, 0x05])
+        # PCIe requester id at byte 0x08. Type nibble 1, value bytes swapped.
+        bdf = ft601_config_reply([0x00081600], [1])
+        self.assertEqual(struct.unpack_from("<I", bdf)[0], 0xE0000001)
+        self.assertEqual(list(_leechcore_config_bytes(bdf, 0x0008, 2, 0x0001)), [0x16, 0x00])
+        # A write still produces a datagram. An empty one aborts FT_ReadPipe.
+        self.assertEqual(len(ft601_config_reply([], [])), 32)
+
+    def test_memory_read_comes_back_as_a_completion_tlp(self):
+        # LeechCore's own bytes for one dword at 0x1000, tag 0x11.
+        raw = _leechcore_mrd(0x1000, 1, tag=0x11)
+        beats, reads = memory_request(raw)
+        self.assertEqual(reads, [(0x11, 0x00, 1, 4)])
+        self.assertGreaterEqual(len(beats), 6)
+        # A page is more than one tunnel read, so the byte count steps down.
+        wide = _leechcore_mrd(0x2000, 40, tag=0x02)
+        _beats, pieces = memory_request(wide)
+        self.assertEqual(pieces, [(0x02, 0x00, 32, 160), (0x02, 0x00, 8, 32)])
+        blob = ft601_memory_reply(reads, [0x0032A067])
+        tlps = _leechcore_tlps(blob)
+        self.assertEqual(len(tlps), 1)
+        header = _swapped_header(tlps[0])
+        self.assertEqual(header["type"], 0x4A)
+        self.assertEqual(header["length"], 1)
+        self.assertEqual(header["tag"], 0x11)
+        self.assertEqual(header["lower"], 0x00)
+        self.assertEqual(header["bytecount"], 4)
+        self.assertEqual(tlps[0][12:16], struct.pack("<I", 0x0032A067))
+        # Register frames are not memory TLPs, and a bare dword is neither.
+        self.assertIsNone(memory_request(bytes.fromhex("0000000000001377")))
+        self.assertEqual(memory_request(struct.pack("<II", 0xFFEEDDCC, 0x77020000)), ([], []))
+
+    def test_a_page_of_completions_satisfies_the_scatter_callback(self):
+        # Length 0 is how LeechCore encodes a 4 KiB read. The first
+        # completion's byte count is 4096, which the 12-bit field stores
+        # as 0. Tag 0x80 is the first batch's ECC bit.
+        raw = _leechcore_mrd(0x100000000, 1024, tag=0x80)
+        raw += struct.pack("<II", 0xFFEEDDCC, 0x77020000)
+        beats, reads = memory_request(raw)
+        self.assertEqual(len(reads), 32)
+        self.assertEqual(reads[0], (0x80, 0x00, 32, 4096))
+        self.assertEqual(reads[1][3], 3968)
+        blob = ft601_memory_reply(reads, [0x0032A067] + [0] * 1023)
+        groups = {}
+        for tlp in _leechcore_tlps(blob):
+            groups.setdefault(_swapped_header(tlp)["tag"], []).append(tlp)
+        self.assertTrue(_page_accepts(groups[0x80], 0x80, 0x100000000))
+        # A second page in the same datagram keeps its own tag.
+        two = b"".join(_leechcore_mrd(0x2000 + i * 0x1000, 1024, tag=0x80 + i)
+                       for i in range(2))
+        _beats, reads = memory_request(two)
+        blob = ft601_memory_reply(reads, [0] * 2048)
+        groups = {}
+        for tlp in _leechcore_tlps(blob):
+            groups.setdefault(_swapped_header(tlp)["tag"], []).append(tlp)
+        self.assertTrue(_page_accepts(groups[0x80], 0x80, 0x2000))
+        self.assertTrue(_page_accepts(groups[0x81], 0x81, 0x3000))
+
+    def test_the_inactivity_arm_is_not_a_register_reply(self):
+        arm = bytes.fromhex("0100010080022377")
+        self.assertTrue(_is_inactivity_arm(arm))
+        self.assertTrue(_is_inactivity_arm(struct.pack("<I", 0x55556666) + arm))
+        self.assertFalse(_is_inactivity_arm(_leechcore_mrd(0x1000, 1, tag=1)))
 
     def test_memory_write_tlp_carries_the_dwords(self):
         dwords = tlp_mwr(0x2000, [0x11223344])
