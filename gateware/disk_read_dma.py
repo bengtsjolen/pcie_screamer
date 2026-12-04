@@ -125,6 +125,10 @@ class DiskReadDMA(Module, AutoCSR):
         self.usb_rx_valid = Signal()
         self.usb_rx_ready = Signal()
         self.active       = Signal()
+        # Set while the receive side is waiting for the next header word.
+        # The idle steer peeks at that word so a tunnel message is not
+        # swallowed as a failed DATA header.
+        self.at_header    = Signal()
 
         # # #
 
@@ -295,6 +299,7 @@ class DiskReadDMA(Module, AutoCSR):
         pay_left = Signal(11)
         rx_wait  = Signal(max=timeout_cycles)
         self.submodules.rx = rx = FSM(reset_state="HUNT")
+        self.comb += self.at_header.eq(rx.ongoing("HUNT") & (inflight != 0))
 
         # A magic word always starts a header attempt, including when it
         # arrives where an opcode or length was expected. Anything else that

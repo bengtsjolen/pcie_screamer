@@ -423,14 +423,22 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
  *   opcode 3 DATA   a = LBA,         b = block count, then b*128 words
  *                    copied from the disk file. The disk engine swaps them.
  *   opcode 4 ERROR  a = LBA,         b = code
+ *   opcode 6 TUNNEL a = cookie,      b = payload words (host → FPGA)
+ *   opcode 7 REPLY  a = cookie,      b = (status << 24) | dword count
+ *   opcode 8 STREAM a = cookie,      b = dword count, then address low/high
+ *                    (FPGA → host). Gateware takes both before this loop.
+ *                    A copy that arrives here is discarded, payload included.
  * One request is outstanding at a time. With no HELLO yet, callers fail
  * immediately so boot (server not running) does not wait out the admin timeout.
  */
 #define FT_MAGIC    0x314D564Eu
-#define FT_OP_HELLO 1u
-#define FT_OP_READ  2u
-#define FT_OP_DATA  3u
-#define FT_OP_ERROR 4u
+#define FT_OP_HELLO  1u
+#define FT_OP_READ   2u
+#define FT_OP_DATA   3u
+#define FT_OP_ERROR  4u
+#define FT_OP_TUNNEL 6u
+#define FT_OP_REPLY  7u
+#define FT_OP_STREAM 8u
 #define FT_RX_VALID (1u << 1)
 #define FT_TX_READY (1u << 0)
 
@@ -488,6 +496,22 @@ static void ft_poll(void)
 		uart_puts("ft601: blocks=0x");
 		put_hex(blocks, 8);
 		uart_puts("\r\n");
+	} else if (op == FT_OP_TUNNEL || op == FT_OP_REPLY) {
+		/* b is the payload length (REPLY stores status above it). The
+		 * gateware normally consumes these. Drop a leaked copy so the
+		 * following HELLO stays aligned. */
+		uint32_t n = bsize & 0x00ffffffu;
+		uint32_t sink;
+		while (n--) {
+			if (ft_recv_word(&sink))
+				break;
+		}
+	} else if (op == FT_OP_STREAM) {
+		/* b is how many data dwords the gateware will send, not words
+		 * still sitting in this header. The address is the next two. */
+		uint32_t sink;
+		ft_recv_word(&sink);
+		ft_recv_word(&sink);
 	} else {
 		ft_drain();
 	}

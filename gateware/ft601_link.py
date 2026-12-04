@@ -47,24 +47,69 @@ class FT601CpuLink(Module, AutoCSR):
         self.dma_rx_valid = Signal()
         self.dma_rx_ready = Signal()
 
+        # When set, RX always comes out on ``ext_rx_*`` (logical words, after
+        # the byte swap) and a steer in front of the disk and CPU paths
+        # decides who sees each word. TX while the disk does not own the
+        # pipe comes from ``ext_tx_*`` instead of the CPU CSR. Left clear,
+        # the link is the direct CPU/disk mux the disk tests use.
+        self.steer_en = Signal()
+        self.ext_rx_data  = Signal(32)
+        self.ext_rx_valid = Signal()
+        self.ext_rx_ready = Signal()
+        self.ext_tx_data  = Signal(32)
+        self.ext_tx_valid = Signal()
+        self.ext_tx_ready = Signal()
+        self.ext_disk_rx_data  = Signal(32)
+        self.ext_disk_rx_valid = Signal()
+        self.ext_disk_rx_ready = Signal()
+        self.ext_cpu_rx_data  = Signal(32)
+        self.ext_cpu_rx_valid = Signal()
+        self.ext_cpu_rx_ready = Signal()
+        self.ext_cpu_tx_ready = Signal()
+
         # # #
 
         self.comb += [
+            # Transmit -----------------------------------------------------------------
             If(self.dma_grant,
                 phy.sink.data.eq(bswap32(self.dma_tx_data)),
                 phy.sink.valid.eq(self.dma_tx_valid),
                 self.dma_tx_ready.eq(phy.sink.ready),
-                self.dma_rx_data.eq(bswap32(phy.source.data)),
-                self.dma_rx_valid.eq(phy.source.valid),
-                phy.source.ready.eq(self.dma_rx_ready),
+                self.status.fields.tx_ready.eq(0),
+            ).Elif(self.steer_en,
+                phy.sink.data.eq(bswap32(self.ext_tx_data)),
+                phy.sink.valid.eq(self.ext_tx_valid),
+                self.ext_tx_ready.eq(phy.sink.ready),
+                self.dma_tx_ready.eq(0),
+                self.status.fields.tx_ready.eq(self.ext_cpu_tx_ready),
             ).Else(
                 phy.sink.data.eq(bswap32(self.tx.storage)),
                 phy.sink.valid.eq(self.tx.re),
+                self.dma_tx_ready.eq(0),
                 self.status.fields.tx_ready.eq(phy.sink.ready),
-                self.rx.status.eq(bswap32(phy.source.data)),
+            ),
+            # Receive ------------------------------------------------------------------
+            If(self.steer_en,
+                self.ext_rx_data.eq(bswap32(phy.source.data)),
+                self.ext_rx_valid.eq(phy.source.valid),
+                phy.source.ready.eq(self.ext_rx_ready),
+                self.dma_rx_data.eq(self.ext_disk_rx_data),
+                self.dma_rx_valid.eq(self.dma_grant & self.ext_disk_rx_valid),
+                self.ext_disk_rx_ready.eq(self.dma_grant & self.dma_rx_ready),
+                self.rx.status.eq(self.ext_cpu_rx_data),
+                self.status.fields.rx_valid.eq(~self.dma_grant & self.ext_cpu_rx_valid),
                 # CSRStatus.we is the read strobe: the value returned is the
                 # current head, and the pop is visible to the next read.
+                self.ext_cpu_rx_ready.eq(~self.dma_grant & self.rx.we),
+            ).Elif(self.dma_grant,
+                self.dma_rx_data.eq(bswap32(phy.source.data)),
+                self.dma_rx_valid.eq(phy.source.valid),
+                phy.source.ready.eq(self.dma_rx_ready),
+                self.status.fields.rx_valid.eq(0),
+            ).Else(
+                self.rx.status.eq(bswap32(phy.source.data)),
                 phy.source.ready.eq(self.rx.we),
                 self.status.fields.rx_valid.eq(phy.source.valid),
+                self.dma_rx_valid.eq(0),
             ),
         ]

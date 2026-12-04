@@ -202,11 +202,7 @@ class SoCNVMeSquirrel(SoCCore):
 
         # Host-memory DMA (CPU-driven) -------------------------------------------------------
         self.submodules.host_dma = host_dma = PCIeHostDMA(endpoint, depth=1024)
-        self.comb += [
-            host_dma.requester_id.eq(pcie_phy.id),
-            # Abandoned reads must clear the controller tag queue. See PCIeHostDMA.
-            endpoint.crossbar.tlp_ctrl_rst.eq(host_dma.ctrl_rst),
-        ]
+        self.comb += host_dma.requester_id.eq(pcie_phy.id)
 
         # MSI --------------------------------------------------------------------------------
         self.submodules.pcie_msi = pcie_msi = LitePCIeMSI()
@@ -216,26 +212,11 @@ class SoCNVMeSquirrel(SoCCore):
 
         # Disk backing store -----------------------------------------------------------------
         if backend == "ft601":
-            # TX holds one command of READ headers plus END (16*4 + 4 words,
-            # with margin). RX holds the payload stream while PCIe drains it.
-            self.submodules.usb_phy = FT601Sync(
-                platform.request("usb_fifo"), dw=32, timeout=256,
-                read_fifo_depth=16384, write_fifo_depth=128)
-            self.submodules.ft601 = cpu_link = FT601CpuLink(self.usb_phy)
-            self.submodules.disk_dma = disk_dma = DiskReadDMA(endpoint)
-            self.comb += [
-                cpu_link.dma_grant.eq(disk_dma.active),
-                cpu_link.dma_tx_data.eq(disk_dma.usb_tx_data),
-                cpu_link.dma_tx_valid.eq(disk_dma.usb_tx_valid),
-                disk_dma.usb_tx_ready.eq(cpu_link.dma_tx_ready),
-                disk_dma.usb_rx_data.eq(cpu_link.dma_rx_data),
-                disk_dma.usb_rx_valid.eq(cpu_link.dma_rx_valid),
-                cpu_link.dma_rx_ready.eq(disk_dma.usb_rx_ready),
-                disk_dma.requester_id.eq(pcie_phy.id),
-                self.usb_phy.hold_read.eq(disk_dma.active),
-            ]
+            self._connect_ft601(platform, endpoint, pcie_phy)
             self.add_constant("DISK_BACKEND_FT601", 1)
         else:
+            # Abandoned reads must clear the controller tag queue. See PCIeHostDMA.
+            self.comb += endpoint.crossbar.tlp_ctrl_rst.eq(self.host_dma.ctrl_rst)
             if disk_image is None:
                 disk_image = build_fat12_image(DEFAULT_DISK_SIZE)
             disk_words = image_to_words(disk_image)
@@ -251,6 +232,29 @@ class SoCNVMeSquirrel(SoCCore):
         self.add_constant("WAIT_SPIN_SCALE", CPU_SPIN_SCALE[cpu_variant])
         if timer_waits:
             self.add_constant("WAIT_TIMER", 1)
+
+    def _connect_ft601(self, platform, endpoint, pcie_phy):
+        """Disk-only FT601 path. A subclass can replace this."""
+        # Abandoned reads must clear the controller tag queue. See PCIeHostDMA.
+        self.comb += endpoint.crossbar.tlp_ctrl_rst.eq(self.host_dma.ctrl_rst)
+        # TX holds one command of READ headers plus END (16*4 + 4 words,
+        # with margin). RX holds the payload stream while PCIe drains it.
+        self.submodules.usb_phy = FT601Sync(
+            platform.request("usb_fifo"), dw=32, timeout=256,
+            read_fifo_depth=16384, write_fifo_depth=128)
+        self.submodules.ft601 = cpu_link = FT601CpuLink(self.usb_phy)
+        self.submodules.disk_dma = disk_dma = DiskReadDMA(endpoint)
+        self.comb += [
+            cpu_link.dma_grant.eq(disk_dma.active),
+            cpu_link.dma_tx_data.eq(disk_dma.usb_tx_data),
+            cpu_link.dma_tx_valid.eq(disk_dma.usb_tx_valid),
+            disk_dma.usb_tx_ready.eq(cpu_link.dma_tx_ready),
+            disk_dma.usb_rx_data.eq(cpu_link.dma_rx_data),
+            disk_dma.usb_rx_valid.eq(cpu_link.dma_rx_valid),
+            cpu_link.dma_rx_ready.eq(disk_dma.usb_rx_ready),
+            disk_dma.requester_id.eq(pcie_phy.id),
+            self.usb_phy.hold_read.eq(disk_dma.active),
+        ]
 
     def check_bios_requirements(self):
         for mem in ["rom", "sram"]:

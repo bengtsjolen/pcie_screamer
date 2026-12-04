@@ -19,6 +19,25 @@ Wire format, both directions, little-endian uint32 words. A message is a
     3 DATA   host → FPGA   a = LBA,         b = block count, then the bytes
     4 ERROR  host → FPGA   a = LBA,         b = reason
     5 END    FPGA → host   a = how many READs were in this burst, b = 0
+    6 TUNNEL host → FPGA   a = cookie,      b = payload words, then the beats
+                         of one or more PCILeech TLPs. Bit 18 of a flags
+                         word ends that TLP. Completion dwords come back
+                         in TLP order, then a REPLY whose dword count is 0.
+    7 REPLY  FPGA → host   a = cookie
+                         b = (status << 24) | dword count, then the dwords
+    8 STREAM host → FPGA   a = cookie,      b = dword count, then address
+                         low and address high. The FPGA sends b data dwords
+                         and then a REPLY whose dword count is 0.
+
+TUNNEL is one PCILeech TLP, sent only while no disk burst is outstanding.
+Each PCILeech beat is a data dword followed by a flags dword: 0x77 in bits
+31:24, type 0 in bits 17:16, and bit 18 set on the last beat. The FPGA turns
+a memory read or write into PCIe requests and answers with REPLY. status
+is 0 on success, 1 if the frame is malformed, 2 if the TLP is not a
+dword-aligned memory read or write of 1..32 dwords, and 3 if the
+completion failed. A write's dword count is 0. ``--tunnel ADDR:PORT``
+listens for one local client; the framing on that socket is little-endian
+cookie, nwords, words, and the answer is cookie, status, nwords, words.
 
 One NVMe command is a burst of READ headers followed by END. The server
 reads that whole burst, then writes every DATA reply in one transfer so
@@ -55,6 +74,7 @@ import collections
 import ctypes
 import mmap
 import signal
+import socket
 import struct
 import sys
 import time
@@ -65,6 +85,20 @@ OP_READ = 2
 OP_DATA = 3
 OP_ERROR = 4
 OP_END = 5
+OP_TUNNEL = 6
+OP_REPLY = 7
+OP_STREAM = 8
+# Beat words, not TLPs. A message holds as many TLPs as fit in this.
+TUNNEL_MAX_WORDS = 1 << 20
+TUNNEL_QUIET = 0.02
+STREAM_MAX_DWORDS = 4 << 20
+# A stream request on the tunnel socket starts with this word, then cookie,
+# dword count, address low, address high. A normal request starts with the cookie.
+STREAM_MSG = 0x5354524D
+ST_OK = 0
+ST_BAD = 1
+ST_UNSUP = 2
+ST_PCIE = 3
 BLOCK = 512
 MAX_BLOCKS = 8
 HEADER = struct.Struct("<IIII")
@@ -74,6 +108,8 @@ WIRE_HEADER = struct.Struct(">IIII")
 # pins, after the CPU-link byte swap, so either order can show up.
 _PAD_A = 0x66665555
 _PAD_B = 0x55556666
+_PAD_A_BYTES = _PAD_A.to_bytes(4, sys.byteorder)
+_PAD_B_BYTES = _PAD_B.to_bytes(4, sys.byteorder)
 # One burst is at most 32 READs of 8 blocks. The reply buffer holds eight,
 # which is how many commands the firmware stages in one round.
 BURST_BYTES = 32 * (HEADER.size + MAX_BLOCKS * BLOCK)
@@ -192,6 +228,151 @@ def pack_hello(nblocks):
     return HEADER.pack(MAGIC, OP_HELLO, nblocks, BLOCK)
 
 
+def _tlp_len(fmt_type, nwords):
+    """First TLP dword, Xilinx byte order: fmt/type in the low byte."""
+    return ((nwords & 0xFF) << 24) | (((nwords >> 8) & 0x3) << 16) | (fmt_type & 0xFF)
+
+
+def _tlp_addr(value):
+    """One address dword. The first transmitted byte is the high address byte."""
+    return int.from_bytes((value & 0xFFFFFFFF).to_bytes(4, "big"), "little")
+
+
+def tlp_mrd(addr, nwords):
+    """Memory-read TLP dwords for `nwords` at `addr` (dword aligned)."""
+    if nwords < 1 or nwords > 32:
+        raise ValueError(f"bad read length {nwords}")
+    if addr & 3:
+        raise ValueError(f"address 0x{addr:x} is not dword aligned")
+    if addr >= (1 << 32):
+        return [_tlp_len(0x20, nwords), 0xFF000000,
+                _tlp_addr(addr >> 32), _tlp_addr(addr)]
+    return [_tlp_len(0x00, nwords), 0xFF000000, _tlp_addr(addr)]
+
+
+def tlp_mwr(addr, data):
+    """Memory-write TLP dwords. `data` is in the byte order the FPGA stores."""
+    nwords = len(data)
+    if nwords < 1 or nwords > 32:
+        raise ValueError(f"bad write length {nwords}")
+    if addr & 3:
+        raise ValueError(f"address 0x{addr:x} is not dword aligned")
+    if addr >= (1 << 32):
+        head = [_tlp_len(0x60, nwords), 0xFF000000,
+                _tlp_addr(addr >> 32), _tlp_addr(addr)]
+    else:
+        head = [_tlp_len(0x40, nwords), 0xFF000000, _tlp_addr(addr)]
+    return head + list(data)
+
+
+def pcileech_beats(dwords):
+    """PCILeech FT601 words for one TLP: data, flags, data, flags, ..."""
+    words = []
+    last = len(dwords) - 1
+    for i, dword in enumerate(dwords):
+        flags = 0x77000000
+        if i == last:
+            flags |= 1 << 18
+        words.append(dword & 0xFFFFFFFF)
+        words.append(flags)
+    return words
+
+
+def _tlp_fields(dword):
+    """fmt/type and length from a TLP's first dword, Xilinx byte order."""
+    ftype = dword & 0xFF
+    length = ((dword >> 24) & 0xFF) | (((dword >> 16) & 0x3) << 8)
+    return ftype, length
+
+
+def tunnel_read_dwords(beats):
+    """Completion dwords a PCILeech beat stream will return.
+
+    ``None`` if the beats are not a sequence of memory reads and writes
+    the gateware accepts. Writes contribute nothing.
+    """
+    if len(beats) < 2 or len(beats) % 2 or len(beats) > TUNNEL_MAX_WORDS:
+        return None
+    total = 0
+    cur = []
+    saw_last = False
+    for i in range(0, len(beats), 2):
+        data, flags = beats[i], beats[i + 1]
+        if (flags >> 24) != 0x77 or ((flags >> 16) & 3) != 0:
+            return None
+        cur.append(data)
+        saw_last = bool(flags & (1 << 18))
+        if not saw_last:
+            if len(cur) >= 36:
+                return None
+            continue
+        ftype, length = _tlp_fields(cur[0])
+        if ftype in (0x00, 0x20):
+            hdr = 4 if ftype == 0x20 else 3
+            if length < 1 or length > 32 or len(cur) != hdr:
+                return None
+            total += length
+        elif ftype in (0x40, 0x60):
+            hdr = 4 if ftype == 0x60 else 3
+            if length < 1 or length > 32 or len(cur) != hdr + length:
+                return None
+        else:
+            return None
+        cur = []
+    if cur or not saw_last:
+        return None
+    return total
+
+
+def pack_tunnel(cookie, words):
+    """TUNNEL message. `words` are the PCILeech beats, logical endian."""
+    if len(words) < 2 or len(words) > TUNNEL_MAX_WORDS or len(words) % 2:
+        raise ValueError(f"tunnel payload is {len(words)} words")
+    return HEADER.pack(MAGIC, OP_TUNNEL, cookie & 0xFFFFFFFF, len(words)) + struct.pack(
+        f"<{len(words)}I", *words)
+
+
+def pack_stream(cookie, addr, dwords):
+    """STREAM message. One read of `dwords` at a linear physical `addr`."""
+    if dwords < 2 or dwords > STREAM_MAX_DWORDS or dwords & 1:
+        raise ValueError(f"stream length {dwords} dwords")
+    if addr & 7:
+        raise ValueError(f"address 0x{addr:x} is not 8-byte aligned")
+    return HEADER.pack(MAGIC, OP_STREAM, cookie & 0xFFFFFFFF, dwords) + struct.pack(
+        "<II", addr & 0xFFFFFFFF, (addr >> 32) & 0xFFFFFFFF)
+
+
+def pop_reply(words):
+    """Pop one complete REPLY from the front of `words`.
+
+    Stray words before it are dropped. A disk header stops the search, so a
+    READ burst is left for ``take_burst``. Returns ``(cookie, status, dwords)``
+    or None if the reply has not all arrived.
+    """
+    i = 0
+    n = len(words)
+    while i + 4 <= n:
+        if words[i] != MAGIC:
+            i += 1
+            continue
+        if words[i + 1] != OP_REPLY:
+            if i:
+                del words[:i]
+            return None
+        nwords = words[i + 3] & 0xFFFFFF
+        end = i + 4 + nwords
+        if end > n:
+            if i:
+                del words[:i]
+            return None
+        cookie = words[i + 2]
+        status = words[i + 3] >> 24
+        payload = words[i + 4:end]
+        del words[:end]
+        return cookie, status, payload
+    return None
+
+
 def pack_data(image, lba, nblocks):
     """DATA reply, or None if the request is outside the image or too big."""
     if nblocks < 1 or nblocks > MAX_BLOCKS:
@@ -213,14 +394,21 @@ def parse_header(blob):
 
 
 def wire_to_words(raw):
-    """Logical words of an IN transfer, with the idle filler removed."""
+    """Logical words of an IN transfer, with the idle filler removed.
+
+    A buffer with no filler comes back as an array, so a long stream is not
+    copied into a Python list one word at a time.
+    """
     words = array.array("I")
     words.frombytes(raw)
     words.byteswap()
+    blob = words.tobytes()
+    if _PAD_A_BYTES not in blob and _PAD_B_BYTES not in blob:
+        return words
     return [w for w in words if w != _PAD_A and w != _PAD_B]
 
 
-def take_burst(words, odd=None):
+def take_burst(words, odd=None, replies=None):
     """Pop one burst of READ headers, up to its END, off the front of `words`.
 
     Returns the (lba, count) pairs, or None if END has not arrived yet. In
@@ -244,6 +432,16 @@ def take_burst(words, odd=None):
         op = words[i + 1]
         if op == OP_READ:
             reads.append((words[i + 2], words[i + 3]))
+        elif op == OP_REPLY:
+            nwords = words[i + 3] & 0xFFFFFF
+            end = i + 4 + nwords
+            if end > n:
+                return None
+            if replies is not None:
+                replies.append((words[i + 2], words[i + 3] >> 24, words[i + 4:end]))
+            del words[i:end]
+            n = len(words)
+            continue
         elif op == OP_END:
             if odd is not None and (words[i + 2] != len(reads) or words[i + 3] != 0):
                 odd.append(("burst", words[:i + 4]))
@@ -342,6 +540,34 @@ class _Ft601:
         self.lib.FT_Close(self.handle)
 
 
+class _Xfer(ctypes.Structure):
+    """libusb_transfer, minus the isochronous tail. Layout matches libusb 1.0."""
+    _fields_ = [
+        ("dev_handle", ctypes.c_void_p),
+        ("flags", ctypes.c_uint8),
+        ("endpoint", ctypes.c_uint8),
+        ("type", ctypes.c_uint8),
+        ("timeout", ctypes.c_uint),
+        ("status", ctypes.c_int),
+        ("length", ctypes.c_int),
+        ("actual_length", ctypes.c_int),
+        ("callback", ctypes.c_void_p),
+        ("user_data", ctypes.c_void_p),
+        ("buffer", ctypes.c_void_p),
+        ("num_iso_packets", ctypes.c_int),
+    ]
+
+
+class _Timeval(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long)]
+
+
+_XFER_CB = ctypes.CFUNCTYPE(None, ctypes.POINTER(_Xfer))
+_BULK = 2
+_XFER_COMPLETED = 0
+_XFER_NO_DEVICE = 5
+
+
 class Ft601Lost(Exception):
     """The open FT601 handle is dead. libusb NO_DEVICE is -4."""
 
@@ -388,6 +614,21 @@ class _LibusbFt601:
         # Reused for every transfer. Allocating 16 KiB per poll was a visible
         # part of the gap between two replies.
         self._in = ctypes.create_string_buffer(16384)
+        # A stream stays in one IN session and is pulled in large reads.
+        # Arming a new session per 16 KiB is what held the dump at 9 MB/s.
+        self._stream = ctypes.create_string_buffer(64 * 1024)
+        self._in_open = False
+        self._in_left = 0
+        # Stream reads are submitted before the STREAM command, four deep,
+        # so the chip is drained while the FPGA writes.
+        self._order = []
+        self._queued = 0
+        self._inflight = []
+        self._result = []
+        self._asked = []
+        self._bufs = []
+        self._xfer = []
+        self._cb = None
         self._cmd = ctypes.create_string_buffer(self._SESSION.size)
         for iface in (self.IFACE_CMD, self.IFACE_DATA):
             if self.lib.libusb_kernel_driver_active(self.handle, iface) == 1:
@@ -425,6 +666,15 @@ class _LibusbFt601:
             ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
         ]
         lib.libusb_bulk_transfer.restype = ctypes.c_int
+        lib.libusb_alloc_transfer.argtypes = [ctypes.c_int]
+        lib.libusb_alloc_transfer.restype = ctypes.POINTER(_Xfer)
+        lib.libusb_submit_transfer.argtypes = [ctypes.POINTER(_Xfer)]
+        lib.libusb_submit_transfer.restype = ctypes.c_int
+        lib.libusb_cancel_transfer.argtypes = [ctypes.POINTER(_Xfer)]
+        lib.libusb_cancel_transfer.restype = ctypes.c_int
+        lib.libusb_handle_events_timeout.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_Timeval)]
+        lib.libusb_handle_events_timeout.restype = ctypes.c_int
 
     def _bulk(self, endpoint, buf, n, timeout=None):
         got = ctypes.c_int(0)
@@ -460,6 +710,7 @@ class _LibusbFt601:
         The session has to be armed again for every transfer: the chip ends
         it on the first short packet.
         """
+        self.end_read()
         if not self._arm_in():
             return []
         rc, got = self._bulk(self.EP_IN, self._in, len(self._in), timeout)
@@ -467,10 +718,211 @@ class _LibusbFt601:
             return []
         return wire_to_words(ctypes.string_at(self._in, got - (got % 4)))
 
+    def _pump(self, seconds):
+        seconds = max(0.0, seconds)
+        tv = _Timeval(int(seconds), int((seconds % 1) * 1_000_000))
+        rc = self.lib.libusb_handle_events_timeout(self.ctx, ctypes.byref(tv))
+        if rc == self.ERROR_NO_DEVICE:
+            raise Ft601Lost(rc)
+        return rc
+
+    def _ensure_xfers(self):
+        if self._xfer:
+            return
+        self._cb = _XFER_CB(self._on_xfer)
+        for _ in range(4):
+            self._bufs.append(ctypes.create_string_buffer(64 * 1024))
+            self._xfer.append(self.lib.libusb_alloc_transfer(0))
+            self._inflight.append(False)
+            self._result.append(None)
+            self._asked.append(0)
+
+    def _on_xfer(self, xfer):
+        slot = int(xfer.contents.user_data or 1) - 1
+        self._inflight[slot] = False
+        self._result[slot] = (xfer.contents.status, xfer.contents.actual_length)
+
+    def _submit(self, slot, timeout):
+        n = min(len(self._bufs[slot]), self._in_left - self._queued) & ~3
+        if n < 4:
+            return False
+        x = self._xfer[slot]
+        x.contents.dev_handle = self.handle
+        x.contents.flags = 0
+        x.contents.endpoint = self.EP_IN
+        x.contents.type = _BULK
+        x.contents.timeout = timeout
+        x.contents.length = n
+        x.contents.buffer = ctypes.cast(self._bufs[slot], ctypes.c_void_p)
+        x.contents.user_data = ctypes.c_void_p(slot + 1)
+        x.contents.callback = ctypes.cast(self._cb, ctypes.c_void_p)
+        x.contents.num_iso_packets = 0
+        if self.lib.libusb_submit_transfer(x):
+            return False
+        self._inflight[slot] = True
+        self._asked[slot] = n
+        self._queued += n
+        self._result[slot] = None
+        return True
+
+    def _cancel_primed(self):
+        if not self._xfer:
+            self._order = []
+            self._queued = 0
+            return
+        for i, inflight in enumerate(self._inflight):
+            if inflight:
+                self.lib.libusb_cancel_transfer(self._xfer[i])
+        deadline = time.monotonic() + 0.5
+        while any(self._inflight) and time.monotonic() < deadline:
+            self._pump(0.05)
+        self._inflight = [False] * len(self._inflight)
+        self._result = [None] * len(self._result)
+        self._order = []
+        self._queued = 0
+
+    def prime_stream(self, session):
+        """Arm IN and queue the reads before the FPGA is told to send."""
+        self.end_read()
+        length = max(int(session), self.SESSION_LEN)
+        length = min(length, 4 << 20) & ~1023
+        if not self._session(1, length):
+            length = self.SESSION_LEN
+            if not self._session(1, length):
+                return False
+        self._in_open = True
+        self._in_left = length
+        self._queued = 0
+        self._ensure_xfers()
+        self._order = []
+        for i in range(len(self._xfer)):
+            if self._in_left - self._queued < 4:
+                break
+            if not self._submit(i, 1000):
+                self.end_read()
+                return False
+            self._order.append(i)
+        return True
+
+    def _take_primed(self, timeout):
+        slot = self._order[0]
+        deadline = time.monotonic() + timeout / 1000
+        while self._result[slot] is None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return []
+            self._pump(min(left, 0.05))
+        status, got = self._result[slot]
+        self._result[slot] = None
+        self._order.pop(0)
+        self._queued -= self._asked[slot]
+        if status == _XFER_NO_DEVICE:
+            raise Ft601Lost(status)
+        short = status != _XFER_COMPLETED or got < self._asked[slot]
+        raw = b""
+        if got >= 4:
+            raw = ctypes.string_at(self._bufs[slot], got - (got % 4))
+        if not short and self._in_open and self._submit(slot, 1000):
+            self._order.append(slot)
+        elif self._in_open:
+            # A short ends the session. Keep bytes already sitting in the
+            # other buffers; cancelling those transfers drops them.
+            self._in_open = False
+            for i, inflight in enumerate(self._inflight):
+                if inflight:
+                    self.lib.libusb_cancel_transfer(self._xfer[i])
+            deadline = time.monotonic() + 0.2
+            while any(self._inflight) and time.monotonic() < deadline:
+                self._pump(0.02)
+            self._abort_in()
+        return wire_to_words(raw) if raw else []
+
+    def read_continued(self, timeout, session):
+        """Keep one IN session open and return the next chunk of words.
+
+        A short packet ends the session. The caller arms the next one by
+        calling again. Idle filler words are removed.
+        """
+        if self._order:
+            return self._take_primed(timeout)
+        if not self._in_open:
+            length = max(int(session), self.SESSION_LEN)
+            length = min(length, self.SESSION_LEN * 8) & ~1023
+            if not self._session(1, length):
+                length = self.SESSION_LEN
+                if not self._session(1, length):
+                    return []
+            self._in_open = True
+            self._in_left = length
+        n = min(len(self._stream), self._in_left)
+        rc, got = self._bulk(self.EP_IN, self._stream, n, timeout)
+        if rc == self.ERROR_TIMEOUT or got < 4:
+            self._in_open = False
+            return []
+        self._in_left -= got
+        # The chip ends the session on a short packet. The next read has
+        # to arm a new one; waiting out the timeout instead costs the gap.
+        if got < n or self._in_left <= 0:
+            self._in_open = False
+        return wire_to_words(ctypes.string_at(self._stream, got - (got % 4)))
+
+    def end_read(self):
+        """Abort an IN session so the next OUT is not stuck behind it."""
+        self._cancel_primed()
+        if self._in_open:
+            self._abort_in()
+            self._in_open = False
+            self._in_left = 0
+
     def _discard_stale(self):
         """Drop READ requests left in the chip from a previous server."""
         while self.read_words(50):
             pass
+
+    def _harvest_ready(self):
+        """Copy IN buffers that already completed and keep the session fed."""
+        if not self._order:
+            return []
+        self._pump(0)
+        words = []
+        for _ in range(8):
+            if not self._order or self._result[self._order[0]] is None:
+                break
+            words.extend(self._take_primed(1))
+            self._pump(0)
+        return words
+
+    def write_fed(self, data):
+        """Write `data` in small pieces, draining IN between them.
+
+        The FPGA emits the reply while it is still reading the command. A
+        single bulk write of the whole command fills the IN buffers and
+        then stalls both pipes.
+        """
+        blob = bytes(data)
+        off = 0
+        early = []
+        stalls = 0
+        buf = ctypes.create_string_buffer(blob, len(blob))
+        while off < len(blob):
+            if not self._in_open and not self.prime_stream(4 << 20):
+                return False, early
+            n = min(16 * 1024, len(blob) - off)
+            rc, sent = self._bulk(
+                self.EP_OUT, ctypes.c_void_p(ctypes.addressof(buf) + off), n, 100)
+            if sent:
+                off += sent
+                stalls = 0
+            elif rc == self.ERROR_TIMEOUT:
+                stalls += 1
+                if stalls > 100:
+                    print(f"usb write stalled at {off}/{len(blob)}", flush=True)
+                    return False, early
+            else:
+                print(f"usb write rc={rc} n={sent}/{n} at {off}", flush=True)
+                return False, early
+            early.extend(self._harvest_ready())
+        return True, early
 
     def write(self, data, n=None):
         """Write the first `n` bytes. Retry a timeout; do not exit the process.
@@ -526,7 +978,243 @@ def dump_recent(recent, words, now):
         print("recent: waiting " + " ".join(f"{w:08x}" for w in words[:64]), flush=True)
 
 
-def serve(dev, image):
+_REQ = struct.Struct("<II")
+_ANS = struct.Struct("<III")
+_STREAM_REQ = struct.Struct("<IIIII")
+_STREAM_ANS = struct.Struct("<IIII")
+
+
+class TunnelHub:
+    """One local client, answered on the FT601 only while the disk pipe is quiet.
+
+    The socket request is cookie, nwords, then nwords little-endian payload
+    words. The answer is cookie, status, nwords, then the completion dwords.
+    """
+
+    def __init__(self, spec):
+        host, port = spec.rsplit(":", 1)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host, int(port)))
+        self.sock.listen(1)
+        self.sock.setblocking(False)
+        self.client = None
+        self.buf = b""
+        self.pending = None
+        self.pending_stream = None
+        self.stream = None
+        self.waiting = None
+        self.quiet_since = None
+        print(f"tunnel listening on {host}:{int(port)}", flush=True)
+
+    def close(self):
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+        self.sock.close()
+
+    def _take_client(self):
+        if self.client is not None:
+            return
+        try:
+            self.client, _addr = self.sock.accept()
+        except BlockingIOError:
+            return
+        self.client.setblocking(False)
+        self.buf = b""
+
+    def _read_client(self):
+        if self.client is None or self.pending is not None or self.waiting is not None:
+            return
+        try:
+            chunk = self.client.recv(4096)
+        except BlockingIOError:
+            return
+        except ConnectionError:
+            self.client.close()
+            self.client = None
+            self.buf = b""
+            return
+        if not chunk:
+            self.client.close()
+            self.client = None
+            self.buf = b""
+            return
+        self.buf += chunk
+        if len(self.buf) >= 4 and struct.unpack_from("<I", self.buf)[0] == STREAM_MSG:
+            if len(self.buf) < _STREAM_REQ.size:
+                return
+            _magic, cookie, count, lo, hi = _STREAM_REQ.unpack_from(self.buf)
+            self.buf = self.buf[_STREAM_REQ.size:]
+            addr = (hi << 32) | lo
+            if count < 2 or count & 1 or count > STREAM_MAX_DWORDS or addr & 7:
+                self._answer_stream(cookie, ST_BAD, 0, 0)
+                return
+            self.pending_stream = (cookie, addr, count)
+            return
+        if len(self.buf) < _REQ.size:
+            return
+        cookie, nwords = _REQ.unpack_from(self.buf)
+        if nwords > TUNNEL_MAX_WORDS or nwords % 2 or nwords < 2:
+            self._answer(cookie, ST_BAD, [])
+            self.client.close()
+            self.client = None
+            self.buf = b""
+            return
+        need = _REQ.size + nwords * 4
+        if len(self.buf) < need:
+            return
+        payload = list(struct.unpack_from(f"<{nwords}I", self.buf, _REQ.size))
+        self.buf = self.buf[need:]
+        self.pending = (cookie, payload)
+
+    def _answer(self, cookie, status, payload):
+        if self.client is None:
+            return
+        blob = _ANS.pack(cookie & 0xFFFFFFFF, status, len(payload))
+        if payload:
+            blob += struct.pack(f"<{len(payload)}I", *payload)
+        try:
+            self.client.sendall(blob)
+        except (BlockingIOError, ConnectionError):
+            self.client.close()
+            self.client = None
+
+    def _answer_stream(self, cookie, status, count, first):
+        if self.client is None:
+            return
+        blob = _STREAM_ANS.pack(cookie & 0xFFFFFFFF, status, count, first & 0xFFFFFFFF)
+        try:
+            self.client.sendall(blob)
+        except (BlockingIOError, ConnectionError):
+            self.client.close()
+            self.client = None
+
+    def absorb(self, words):
+        """Pull one STREAM payload and its REPLY trailer out of `words`.
+
+        Data dwords are discarded apart from the first, which is returned to
+        the client so a known page can be checked without keeping the rest.
+        """
+        st = self.stream
+        if st is None:
+            return
+        early = st.get("early")
+        if early:
+            need = st["count"] - st["got"]
+            take = min(len(early), need)
+            if take:
+                if st["got"] == 0:
+                    st["first"] = early[0]
+                if st.get("keep") is not None:
+                    st["keep"].extend(early[:take])
+                del early[:take]
+                st["got"] += take
+            if early and st["got"] >= st["count"]:
+                words[:0] = early
+                del early[:]
+        need = st["count"] - st["got"]
+        if need and words:
+            take = min(len(words), need)
+            if st["got"] == 0:
+                st["first"] = words[0]
+            if st.get("keep") is not None:
+                st["keep"].extend(words[:take])
+            del words[:take]
+            st["got"] += take
+        if st["got"] < st["count"]:
+            return
+        got = pop_reply(words)
+        if got is None:
+            return
+        cookie, status, _payload = got
+        if cookie != st["cookie"]:
+            status = ST_BAD
+        if st.get("keep") is not None:
+            dt = time.perf_counter() - st["t0"]
+            nbytes = st["got"] * 4
+            rate = nbytes / dt / 1e6 if dt else 0
+            print(f"tunnel {nbytes} bytes in {dt:.3f}s  {rate:.3f} MB/s  status {status}",
+                  flush=True)
+            self._answer(cookie, status, st["keep"])
+            self.stream = None
+            return
+        dt = time.perf_counter() - st["t0"]
+        nbytes = st["got"] * 4
+        rate = nbytes / dt / 1e6 if dt else 0
+        print(f"stream {nbytes} bytes in {dt:.3f}s  {rate:.3f} MB/s  status {status}",
+              flush=True)
+        self._answer_stream(cookie, status, st["got"], st["first"])
+        self.stream = None
+
+    def ready(self, words, now):
+        """True once the disk pipe has been empty for TUNNEL_QUIET seconds."""
+        if self.waiting is not None or self.stream is not None:
+            return False
+        if self.pending is None and self.pending_stream is None:
+            return False
+        if words:
+            self.quiet_since = None
+            return False
+        if self.quiet_since is None:
+            self.quiet_since = now
+            return False
+        return now - self.quiet_since >= TUNNEL_QUIET
+
+    def send(self, dev):
+        if self.pending_stream is not None:
+            cookie, addr, count = self.pending_stream
+            prime = getattr(dev, "prime_stream", None)
+            if prime is not None:
+                prime(max(count * 8, 64 * 1024))
+            dev.write(swap_words(pack_stream(cookie, addr, count)))
+            self.stream = {"cookie": cookie, "count": count, "got": 0,
+                           "first": 0, "t0": time.perf_counter()}
+            self.pending_stream = None
+            self.quiet_since = None
+            return
+        cookie, payload = self.pending
+        expect = tunnel_read_dwords(payload)
+        if expect is None:
+            self._answer(cookie, ST_BAD, [])
+            self.pending = None
+            self.quiet_since = None
+            return
+        if expect >= 256:
+            prime = getattr(dev, "prime_stream", None)
+            if prime is not None:
+                prime(max(expect * 8, 64 * 1024))
+        blob = swap_words(pack_tunnel(cookie, payload))
+        early = []
+        fed = getattr(dev, "write_fed", None) if expect >= 256 else None
+        if fed is not None:
+            ok, early = fed(blob)
+            if not ok:
+                self._answer(cookie, ST_PCIE, [])
+                self.pending = None
+                self.quiet_since = None
+                return
+        else:
+            dev.write(blob)
+        self.stream = {"cookie": cookie, "count": expect, "got": 0,
+                       "first": 0, "keep": [], "early": early,
+                       "t0": time.perf_counter()}
+        self.pending = None
+        self.quiet_since = None
+
+    def complete(self, cookie, status, payload):
+        if self.waiting != cookie:
+            return False
+        self.waiting = None
+        self._answer(cookie, status, payload)
+        return True
+
+    def poll(self):
+        self._take_client()
+        self._read_client()
+
+
+def serve(dev, image, tunnel=None):
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
     while not dev.write(hello):
@@ -552,11 +1240,47 @@ def serve(dev, image):
     if hasattr(signal, "SIGUSR1"):
         signal.signal(signal.SIGUSR1, lambda signum, frame: asked.__setitem__(0, True))
     while True:
+        # A tunnel reply can sit in front of a disk burst, or inside one
+        # if the two directions met in the same read. Take it before the
+        # disk parser, and again from whatever take_burst steps over.
+        if tunnel is not None:
+            tunnel.poll()
+            if tunnel.stream is not None:
+                tunnel.absorb(words)
+                if tunnel.stream is not None:
+                    left = tunnel.stream["count"] - tunnel.stream["got"]
+                    read = getattr(dev, "read_continued", None)
+                    if read is None:
+                        new = dev.read_words(1000)
+                    else:
+                        new = read(1000, max(left * 8, 64 * 1024))
+                    now = time.monotonic()
+                    if new:
+                        # Count this chunk in place. Only a short tail, the
+                        # reply that follows the data, is kept on `words`.
+                        tunnel.absorb(new)
+                        if new:
+                            words.extend(new)
+                        last_data = now
+                    if tunnel.stream is not None:
+                        continue
+                end = getattr(dev, "end_read", None)
+                if end is not None:
+                    end()
+            while True:
+                got = pop_reply(words)
+                if got is None:
+                    break
+                tunnel.complete(*got)
         # Every burst that has fully arrived is answered in one transfer.
         n = 0
         answered = []
         while n + BURST_BYTES <= len(out):
-            reads = take_burst(words, odd)
+            found = []
+            reads = take_burst(words, odd, found)
+            if tunnel is not None:
+                for got in found:
+                    tunnel.complete(*got)
             if reads is None:
                 break
             n = pack_replies(out, n, image, reads)
@@ -569,7 +1293,14 @@ def serve(dev, image):
                       + " ".join(f"{w:x}" for w in raw[:96]), flush=True)
             del odd[:]
         if n == 0:
-            new = dev.read_words(dev.TIMEOUT_MS)
+            now = time.monotonic()
+            if tunnel is not None and tunnel.ready(words, now):
+                tunnel.send(dev)
+            timeout = dev.TIMEOUT_MS
+            if tunnel is not None and (
+                    tunnel.pending is not None or tunnel.pending_stream is not None) and not words:
+                timeout = int(TUNNEL_QUIET * 1000)
+            new = dev.read_words(timeout)
             now = time.monotonic()
             if asked[0]:
                 asked[0] = False
@@ -644,8 +1375,11 @@ def main():
                         help="Read the image into memory instead of mapping it")
     parser.add_argument("--lib", default="libftd3xx.so",
                         help="libftd3xx shared library (default: libftd3xx.so on the loader path)")
+    parser.add_argument("--tunnel", metavar="ADDR:PORT",
+                        help="Listen for PCILeech tunnel clients, e.g. 127.0.0.1:7788")
     args = parser.parse_args()
     image = load_image(args.image) if args.load else open_image(args.image)
+    tunnel = TunnelHub(args.tunnel) if args.tunnel else None
     dev = None
     reconnect = False
     try:
@@ -662,7 +1396,7 @@ def main():
                 print("stopped", flush=True)
                 break
             try:
-                serve(dev, image)
+                serve(dev, image, tunnel)
             except Ft601Lost as exc:
                 print(f"FT601 disconnected (rc={exc}); waiting for 0403:601f",
                       flush=True)
@@ -675,6 +1409,8 @@ def main():
     finally:
         if dev is not None:
             dev.close()
+        if tunnel is not None:
+            tunnel.close()
         if isinstance(image, DiskImage):
             image.close()
 

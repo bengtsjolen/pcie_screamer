@@ -7,9 +7,11 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "software"))
 
 from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
-                               OP_HELLO, OP_READ, _on_wire, load_image, open_image,
-                               pack_data, pack_hello, pack_replies, parse_header,
-                               swap_words, take_burst, wire_to_words)
+                               OP_HELLO, OP_READ, OP_REPLY, ST_OK, _on_wire,
+                               load_image, open_image, pack_data, pack_hello,
+                               pack_replies, pack_tunnel, parse_header,
+                               pcileech_beats, pop_reply, swap_words, take_burst,
+                               tlp_mrd, tlp_mwr, wire_to_words)
 
 
 class TestFt601Protocol(unittest.TestCase):
@@ -189,6 +191,35 @@ class TestFt601Protocol(unittest.TestCase):
         n = pack_replies(out, 0, memoryview(image), [(1, 2)])
         self.assertEqual(n, HEADER.size)
         self.assertEqual(parse_header(swap_words(bytes(out[:n]))), (OP_ERROR, 1, 1))
+
+    def test_tunnel_message_and_reply_roundtrip(self):
+        beats = pcileech_beats(tlp_mrd(0x1000, 1))
+        blob = pack_tunnel(0x11, beats)
+        op, cookie, nwords = parse_header(blob)
+        self.assertEqual((op, cookie, nwords), (6, 0x11, len(beats)))
+        # Last beat carries the last flag. Earlier beats do not.
+        self.assertEqual(beats[1], 0x77000000)
+        self.assertEqual(beats[-1], 0x77040000)
+        reply = [MAGIC, OP_REPLY, 0x11, (ST_OK << 24) | 1, 0xA1B2C3D4]
+        words = [0x1111] + reply + [MAGIC, OP_READ, 4, 1]
+        self.assertEqual(pop_reply(words), (0x11, ST_OK, [0xA1B2C3D4]))
+        self.assertEqual(words, [MAGIC, OP_READ, 4, 1])
+
+    def test_burst_parser_steps_over_a_reply(self):
+        reply = [MAGIC, OP_REPLY, 7, 2, 0x10, 0x20]
+        words = [MAGIC, OP_READ, 3, 1] + reply + [MAGIC, OP_END, 1, 0]
+        found = []
+        self.assertEqual(take_burst(words, replies=found), [(3, 1)])
+        self.assertEqual(found, [(7, 0, [0x10, 0x20])])
+        self.assertEqual(words, [])
+
+    def test_memory_write_tlp_carries_the_dwords(self):
+        dwords = tlp_mwr(0x2000, [0x11223344])
+        self.assertEqual(dwords[0] & 0xFF, 0x40)
+        self.assertEqual(dwords[-1], 0x11223344)
+        wide = tlp_mrd(0x1_0000_1000, 1)
+        self.assertEqual(wide[0] & 0xFF, 0x20)
+        self.assertEqual(len(wide), 4)
 
 
 if __name__ == "__main__":
