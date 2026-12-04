@@ -266,8 +266,12 @@ def _tlp_addr(value):
 
 
 def tlp_mrd(addr, nwords):
-    """Memory-read TLP dwords for `nwords` at `addr` (dword aligned)."""
-    if nwords < 1 or nwords > 32:
+    """Memory-read TLP dwords for `nwords` at `addr` (dword aligned).
+
+    A count of 1024 is the PCIe length field 0. The tunnel splits a read
+    longer than 32 dwords itself.
+    """
+    if nwords < 1 or nwords > 1024:
         raise ValueError(f"bad read length {nwords}")
     if addr & 3:
         raise ValueError(f"address 0x{addr:x} is not dword aligned")
@@ -360,7 +364,9 @@ def tunnel_read_dwords(beats):
         ftype, length = _tlp_fields(cur[0])
         if ftype in (0x00, 0x20):
             hdr = 4 if ftype == 0x20 else 3
-            if length < 1 or length > 32 or len(cur) != hdr:
+            if length == 0:
+                length = 1024
+            if length > 1024 or len(cur) != hdr:
                 return None
             total += length
         elif ftype in (0x40, 0x60):
@@ -496,10 +502,11 @@ def ft601_config_reply(words, nibbles):
 
 
 def _split_read(addr, length):
-    """(dword offset, dword count) pieces a memory read is sent as.
+    """(dword offset, dword count) pieces a memory read is answered as.
 
-    The tunnel takes at most 32 dwords, an even count when that is more
-    than one, and stops at a 4 KiB boundary. A PCIe length of 0 means
+    The FPGA issues the read. The reply is still framed the way a split
+    completion is: at most 32 dwords, an even count when that is more
+    than one, and a break at a 4 KiB boundary. A PCIe length of 0 means
     1024 dwords, which is a whole page.
     """
     pieces = []
@@ -522,9 +529,10 @@ def memory_request(data):
     TLPs. Otherwise ``(beats, reads)``. ``beats`` is what the tunnel
     consumes. ``reads`` is one ``(tag, lower_address, dwords, bytecount)``
     for every completion TLP to send back, in the order the data comes.
-    A loopback or resync datagram has neither. A read longer than the
-    tunnel allows is several beats and several completions, with the
-    byte count counting down the way a split PCIe completion does.
+    A loopback or resync datagram has neither. A read is one TLP, including
+    a length of 0 for 1024 dwords. The FPGA splits that into requests of
+    at most 32 dwords. ``reads`` is still one completion per piece, with
+    the byte count counting down the way a split PCIe completion does.
     """
     if len(data) < 8 or len(data) % 4:
         return None
@@ -589,9 +597,9 @@ def memory_request(data):
                 beats.extend(pcileech_beats(tlp_mwr(addr + done * 4, payload[done:done + count])))
             continue
         tag = (dwords[1] >> 16) & 0xFF
+        beats.extend(pcileech_beats(tlp_mrd(addr, length)))
         for done, count in _split_read(addr, length):
             piece = addr + done * 4
-            beats.extend(pcileech_beats(tlp_mrd(piece, count)))
             reads.append((tag, piece & 0x7F, count, length * 4 - done * 4))
     if len(beats) > TUNNEL_MAX_WORDS:
         return None
@@ -602,12 +610,15 @@ def _fast_page_request(tlps):
     """Beats and completions for a batch of whole-page memory reads.
 
     ``None`` when any TLP is not a 4 KiB read on a page boundary. That is
-    the shape of a LeechCore dump, and building it as one array is what
-    keeps a 28-page batch from spending longer in Python than on the FPGA.
+    the shape of a LeechCore dump. Each page is the TLP that arrived: a
+    length of 0, which the tunnel reads as 1024 dwords and splits. The
+    reply is still 32 completions of 32 dwords, byte count counting down
+    from 4096.
     """
     if not tlps:
         return [], []
-    pages = []
+    beats = []
+    reads = []
     for dwords in tlps:
         if len(dwords) < 3:
             return None
@@ -623,36 +634,11 @@ def _fast_page_request(tlps):
             addr = _bswap32(dwords[2])
         if addr & 0xFFF:
             return None
-        pages.append((addr, (dwords[1] >> 16) & 0xFF, wide))
-    step = 0
-    for _addr, _tag, wide in pages:
-        step += 32 * (8 if wide else 6)
-    beats = array.array("I", [0]) * step
-    length_64 = _tlp_len(0x20, 32)
-    length_32 = _tlp_len(0x00, 32)
-    o = 0
-    reads = []
-    for addr, tag, wide in pages:
-        hi = _tlp_addr(addr >> 32) if wide else 0
-        lo = addr & 0xFFFFFFFF
-        kind = length_64 if wide else length_32
+        beats.extend(pcileech_beats(dwords))
+        tag = (dwords[1] >> 16) & 0xFF
         for i in range(32):
-            beats[o] = kind
-            beats[o + 1] = 0x77000000
-            beats[o + 2] = 0xFF000000
-            beats[o + 3] = 0x77000000
-            if wide:
-                beats[o + 4] = hi
-                beats[o + 5] = 0x77000000
-                beats[o + 6] = _tlp_addr(lo + i * 128)
-                beats[o + 7] = 0x77040000
-                o += 8
-            else:
-                beats[o + 4] = _tlp_addr(lo + i * 128)
-                beats[o + 5] = 0x77040000
-                o += 6
             reads.append((tag, 0, 32, 4096 - i * 128))
-    return beats, reads
+    return array.array("I", beats), reads
 
 
 # A 32-dword completion is five records. These bytes do not change from

@@ -36,8 +36,9 @@
 #                                  and a REPLY trailer with a dword count of 0.
 #
 # status 0 ok, 1 malformed frame, 2 unsupported TLP, 3 PCIe completion failed.
-# A write's reply has a dword count of 0. Opcode 6 writes are one dword.
-# Opcode 6 reads are split the same way as opcode 8: up to 32 dwords, on an
+# A write's reply has a dword count of 0. Opcode 6 writes are at most 32
+# dwords, which is what the TLP buffer holds. A read length of 0 means 1024
+# dwords. The issuer splits a read into requests of at most 32 dwords, on an
 # 8-byte boundary, broken at 4 KiB, with four of those requests in flight.
 # Completions stay in request order.
 
@@ -120,7 +121,9 @@ class TunnelEngine(Module):
         beat = Signal(32)
         abort = Signal()
         ftype = Signal(8)
-        length = Signal(10)
+        # 0 in a read TLP is 1024 dwords, so the count needs one more bit
+        # than the 10-bit PCIe field.
+        length = Signal(max=1025)
         is_64 = Signal()
         is_write = Signal()
         hdr_len = Signal(3)
@@ -157,7 +160,7 @@ class TunnelEngine(Module):
         # Opcode 6 read pipeline. One TLP is split into requests; four of
         # those requests may be waiting on the host at once.
         issue_addr = Signal(64)
-        issue_left = Signal(6)
+        issue_left = Signal(max=1025)
         need = Signal(24)
         parsed = Signal()
         comp_left = Signal(6)
@@ -200,7 +203,7 @@ class TunnelEngine(Module):
             ).Else(
                 If(issue_left <= STREAM_TLP,
                     If(issue_left <= rd_room,
-                        raw_n.eq(issue_left),
+                        raw_n.eq(issue_left[:6]),
                     ).Else(
                         raw_n.eq(rd_room[:6]),
                     ),
@@ -532,12 +535,17 @@ class TunnelEngine(Module):
                 NextValue(reply_n, 0),
                 NextValue(reply_i, 0),
                 NextState("EAT"),
-            ).Elif((length == 0) | (length > MAX_DATA),
+            ).Elif(((ftype == _MWR32) | (ftype == _MWR64)) &
+                   ((length == 0) | (length > MAX_DATA)),
+                # A write's dwords have to sit in the TLP buffer.
                 NextValue(status, ST_UNSUP),
                 NextValue(reply_n, 0),
                 NextValue(reply_i, 0),
                 NextState("EAT"),
             ).Else(
+                # A read length of 0 is 1024 dwords. The issuer chops it
+                # into requests of at most 32.
+                NextValue(length, Mux(length == 0, 1024, length)),
                 NextValue(is_64, (ftype == _MRD64) | (ftype == _MWR64)),
                 NextValue(is_write, (ftype == _MWR32) | (ftype == _MWR64)),
                 NextValue(hdr_len, Mux((ftype == _MRD64) | (ftype == _MWR64), 4, 3)),
@@ -589,7 +597,7 @@ class TunnelEngine(Module):
             If(issue_left == 0,
                 If(~abort,
                     NextValue(issue_addr, addr),
-                    NextValue(issue_left, length[:6]),
+                    NextValue(issue_left, length),
                 ),
                 NextValue(need, need + length),
                 NextValue(out_en, 1),

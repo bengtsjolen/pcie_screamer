@@ -19,7 +19,8 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                pack_hello, pack_reg, pack_replies, pack_tunnel,
                                parse_header, pcileech_beats, pop_reply,
                                register_frames, swap_words, take_burst,
-                               tlp_mrd, tlp_mwr, wire_to_words, TunnelHub)
+                               tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
+                               wire_to_words, TunnelHub)
 
 
 def _leechcore_mrd(addr, nwords, tag):
@@ -405,10 +406,13 @@ class TestFt601Protocol(unittest.TestCase):
         beats, reads = memory_request(raw)
         self.assertEqual(reads, [(0x11, 0x00, 1, 4)])
         self.assertGreaterEqual(len(beats), 6)
-        # A page is more than one tunnel read, so the byte count steps down.
+        # One TLP of 40 dwords. The FPGA splits it; the reply is still two
+        # completions, so the byte count steps down.
         wide = _leechcore_mrd(0x2000, 40, tag=0x02)
-        _beats, pieces = memory_request(wide)
+        wide_beats, pieces = memory_request(wide)
         self.assertEqual(pieces, [(0x02, 0x00, 32, 160), (0x02, 0x00, 8, 32)])
+        self.assertEqual(_tlp_fields(wide_beats[0]), (0x00, 40))
+        self.assertEqual(tunnel_read_dwords(wide_beats), 40)
         blob = ft601_memory_reply(reads, [0x0032A067])
         tlps = _leechcore_tlps(blob)
         self.assertEqual(len(tlps), 1)
@@ -430,6 +434,11 @@ class TestFt601Protocol(unittest.TestCase):
         raw = _leechcore_mrd(0x100000000, 1024, tag=0x80)
         raw += struct.pack("<II", 0xFFEEDDCC, 0x77020000)
         beats, reads = memory_request(raw)
+        # The page TLP is forwarded with length 0. The tunnel reads that as
+        # 1024 dwords. The reply is still 32 completions.
+        self.assertEqual(_tlp_fields(beats[0]), (0x20, 0))
+        self.assertEqual(len(beats), 8)
+        self.assertEqual(tunnel_read_dwords(beats), 1024)
         self.assertEqual(len(reads), 32)
         self.assertEqual(reads[0], (0x80, 0x00, 32, 4096))
         self.assertEqual(reads[1][3], 3968)

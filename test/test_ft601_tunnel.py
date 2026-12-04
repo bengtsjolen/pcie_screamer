@@ -330,6 +330,129 @@ class TestFt601Tunnel(unittest.TestCase):
         self.assertEqual(tx[:32], _to_link(range(0x2000 >> 2, (0x2000 >> 2) + 32)))
         self.assertEqual(tx[32:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x82, 0]))
 
+    def test_a_zero_length_read_is_1024_dwords(self):
+        dut = self.dut
+        port = self.ep.crossbar.port
+        beats = pcileech_beats(tlp_mrd(0x2000, 1024))
+        msg = [FT_MAGIC, FT_OP_TUNNEL, 0x90, len(beats)] + beats
+        tx = []
+        seen = []
+
+        def host():
+            yield dut.tx_ready.eq(1)
+            yield from _send(dut, msg)
+            for _ in range(20000):
+                yield
+
+        def pcie():
+            pending = []
+            beat = 0
+            hold = False
+            for _ in range(20000):
+                if hold:
+                    hold = False
+                    yield port.source.ready.eq(0)
+                elif ((yield port.source.valid) and not (yield port.source.we)
+                        and len(pending) < 4):
+                    seen.append(((yield port.source.adr), (yield port.source.len)))
+                    pending.append(seen[-1])
+                    hold = True
+                    yield port.source.ready.eq(1)
+                else:
+                    yield port.source.ready.eq(0)
+                if pending and not (yield port.sink.valid):
+                    adr, ndw = pending[0]
+                    lo = (adr >> 2) + beat * 2
+                    hi = lo + 1
+                    last = beat * 2 + 2 >= ndw
+                    yield port.sink.dat.eq(lo | (hi << 32))
+                    yield port.sink.last.eq(last)
+                    yield port.sink.end.eq(last)
+                    yield port.sink.err.eq(0)
+                    yield port.sink.valid.eq(1)
+                yield
+                if (yield port.sink.valid) and (yield port.sink.ready):
+                    yield port.sink.valid.eq(0)
+                    _adr, ndw = pending[0]
+                    if beat * 2 + 2 >= ndw:
+                        pending.pop(0)
+                        beat = 0
+                    else:
+                        beat += 1
+                elif not pending:
+                    yield port.sink.valid.eq(0)
+
+        def watch():
+            yield from _beats(dut.tx_valid, dut.tx_ready, dut.tx_data, tx, 20000)
+
+        _run(dut, [host(), pcie(), watch()])
+        self.assertEqual(seen, [(0x2000 + 128 * i, 32) for i in range(32)])
+        base = 0x2000 >> 2
+        self.assertEqual(tx[:1024], _to_link(range(base, base + 1024)))
+        self.assertEqual(tx[1024:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x90, 0]))
+
+    def test_a_read_longer_than_32_dwords_is_split(self):
+        dut = self.dut
+        port = self.ep.crossbar.port
+        beats = pcileech_beats(tlp_mrd(0x3000, 40))
+        msg = [FT_MAGIC, FT_OP_TUNNEL, 0x91, len(beats)] + beats
+        tx = []
+        seen = []
+
+        def host():
+            yield dut.tx_ready.eq(1)
+            yield from _send(dut, msg)
+            for _ in range(4000):
+                yield
+
+        def pcie():
+            pending = []
+            beat = 0
+            hold = False
+            for _ in range(4000):
+                if hold:
+                    hold = False
+                    yield port.source.ready.eq(0)
+                elif (yield port.source.valid) and not (yield port.source.we):
+                    seen.append(((yield port.source.adr), (yield port.source.len)))
+                    pending.append(seen[-1])
+                    hold = True
+                    yield port.source.ready.eq(1)
+                else:
+                    yield port.source.ready.eq(0)
+                if pending and not (yield port.sink.valid):
+                    adr, ndw = pending[0]
+                    lo = (adr >> 2) + beat * 2
+                    hi = lo + 1
+                    last = beat * 2 + 2 >= ndw
+                    yield port.sink.dat.eq(lo | (hi << 32))
+                    yield port.sink.last.eq(last)
+                    yield port.sink.end.eq(last)
+                    yield port.sink.err.eq(0)
+                    yield port.sink.valid.eq(1)
+                yield
+                if (yield port.sink.valid) and (yield port.sink.ready):
+                    yield port.sink.valid.eq(0)
+                    _adr, ndw = pending[0]
+                    if beat * 2 + 2 >= ndw:
+                        pending.pop(0)
+                        beat = 0
+                        if not pending and len(seen) >= 2:
+                            return
+                    else:
+                        beat += 1
+                elif not pending:
+                    yield port.sink.valid.eq(0)
+
+        def watch():
+            yield from _beats(dut.tx_valid, dut.tx_ready, dut.tx_data, tx, 4000)
+
+        _run(dut, [host(), pcie(), watch()])
+        self.assertEqual(seen, [(0x3000, 32), (0x3080, 8)])
+        base = 0x3000 >> 2
+        self.assertEqual(tx[:40], _to_link(range(base, base + 40)))
+        self.assertEqual(tx[40:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x91, 0]))
+
     def test_read_splits_at_the_page_and_an_odd_dword(self):
         dut = self.dut
         port = self.ep.crossbar.port
