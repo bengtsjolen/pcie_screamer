@@ -1,10 +1,12 @@
 """Framing for the FT601 disk server, without the USB device."""
 
 import os
+import socket
 import struct
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "software"))
 
@@ -20,7 +22,8 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                parse_header, pcileech_beats, pop_reply,
                                register_frames, swap_words, take_burst,
                                tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
-                               wire_to_words, TunnelHub)
+                               wire_to_words, DiskServer, RelayCollision, TunnelHub,
+                               RELAY_IDLE, relay_end)
 
 
 def _leechcore_mrd(addr, nwords, tag):
@@ -473,6 +476,129 @@ class TestFt601Protocol(unittest.TestCase):
         wide = tlp_mrd(0x1_0000_1000, 1)
         self.assertEqual(wide[0] & 0xFF, 0x20)
         self.assertEqual(len(wide), 4)
+
+
+class _QuietDevice:
+    TIMEOUT_MS = 20
+    closed = False
+
+    def write(self, data, n=None):
+        return True
+
+    def read_words(self, timeout, link_swapped=True):
+        time.sleep(0.01)
+        return []
+
+    def close(self):
+        self.closed = True
+
+
+class _QuietImage:
+    closed = False
+
+    def __len__(self):
+        return 4096
+
+    def close(self):
+        self.closed = True
+
+
+class StopTests(unittest.TestCase):
+    def test_stop_ends_the_server_thread_and_closes_the_chip(self):
+        dev = _QuietDevice()
+        image = _QuietImage()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
+                mock.patch("nvme_ft601_server.open_image", return_value=image):
+            server = DiskServer("disk.img")
+            server.start()
+            self.assertTrue(server.running)
+            server.stop()
+        self.assertFalse(server.running)
+        self.assertTrue(dev.closed)
+        self.assertTrue(image.closed)
+        self.assertIsNone(server.error)
+
+    def test_starting_twice_is_refused(self):
+        dev = _QuietDevice()
+        image = _QuietImage()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
+                mock.patch("nvme_ft601_server.open_image", return_value=image):
+            server = DiskServer("disk.img")
+            server.start()
+            try:
+                with self.assertRaises(RuntimeError):
+                    server.start()
+            finally:
+                server.stop()
+
+    def test_stop_before_start_is_idle(self):
+        DiskServer("disk.img").stop()
+
+
+class RelayTests(unittest.TestCase):
+    def test_the_trailer_ends_the_relay_buffer(self):
+        prefix = struct.pack("<I", 0x11223344)
+        pad = struct.pack("<I", 0x66665555)
+        trailer = struct.pack("<IIII", MAGIC, OP_REPLY, 7, 0)
+        blob = prefix + pad + trailer + b"xxxx"
+        self.assertEqual(relay_end(blob), len(prefix) + len(pad) + len(trailer))
+        self.assertIsNone(relay_end(prefix + pad + trailer[:12]))
+
+    def test_a_disk_opcode_is_not_part_of_the_relay(self):
+        blob = struct.pack("<IIII", MAGIC, OP_READ, 0, 1)
+        with self.assertRaises(RelayCollision):
+            relay_end(blob)
+
+    def test_a_relay_frame_is_written_and_answered_unchanged(self):
+        hub = TunnelHub(relay="127.0.0.1:0")
+        try:
+            host, port = hub.relay_listen.getsockname()[:2]
+            trailer = struct.pack("<IIII", MAGIC, OP_REPLY, 1, 0)
+            seen = {}
+
+            class Dev:
+                def relay(self, wire, emit):
+                    seen["wire"] = wire
+                    emit(b"\x11\x22\x33\x44" + trailer)
+                    return True
+
+            payload = b"\x00" * 32
+            expect = b"\x11\x22\x33\x44" + trailer
+            sock = socket.create_connection((host, port))
+            try:
+                sock.sendall(struct.pack("<I", len(payload)) + payload)
+                for _ in range(50):
+                    hub.poll()
+                    if hub.relay_wire is not None:
+                        break
+                    time.sleep(0.01)
+                hub.serve_relay(Dev(), [])
+                sock.settimeout(2)
+                body = b""
+                while len(body) < len(expect):
+                    body += sock.recv(len(expect) - len(body))
+            finally:
+                sock.close()
+        finally:
+            hub.close()
+        self.assertEqual(seen["wire"], payload)
+        self.assertEqual(body, expect)
+
+    def test_a_quiet_relay_client_is_dropped(self):
+        hub = TunnelHub(relay="127.0.0.1:0")
+        try:
+            host, port = hub.relay_listen.getsockname()[:2]
+            sock = socket.create_connection((host, port))
+            try:
+                hub.poll()
+                self.assertIsNotNone(hub.relay_client)
+                hub.relay_active = time.monotonic() - RELAY_IDLE - 0.1
+                hub.poll()
+                self.assertIsNone(hub.relay_client)
+            finally:
+                sock.close()
+        finally:
+            hub.close()
 
 
 if __name__ == "__main__":

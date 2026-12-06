@@ -92,6 +92,13 @@ Usage:
     software/nvme_ft601_server.py --load disk.img
     software/nvme_ft601_server.py --udp6 7786 --udp8 7788 disk.img
     software/nvme_ft601_server.py --udpraw 28474 disk.img
+    software/nvme_ft601_server.py --relay 28475 disk.img
+
+Another program can claim and release the same chip::
+
+    server = DiskServer("disk.img", relay=28475)
+    server.start()
+    server.stop()
 """
 
 import argparse
@@ -104,6 +111,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 
 MAGIC = 0x314D564E
@@ -836,6 +844,49 @@ def parse_header(blob):
     return op, a, b
 
 
+class RelayCollision(Exception):
+    """A disk message arrived where the tunnel trailer should be."""
+
+    def __init__(self, start):
+        super().__init__(start)
+        self.start = start
+
+
+_MAGIC_BYTES = struct.pack("<I", MAGIC)
+
+
+def relay_end(buf):
+    """Byte index just past the opcode-7 trailer, or None if it is incomplete.
+
+    Pad dwords are skipped. The bytes in front of the trailer are returned
+    unchanged, so the plugin strips pads and reads the records itself.
+    """
+    n = len(buf) - (len(buf) % 4)
+    i = 0
+    while i + 16 <= n:
+        j = buf.find(_MAGIC_BYTES, i, n)
+        if j < 0 or j + 16 > n:
+            return None
+        if j & 3:
+            i = j + 1
+            continue
+        op = int.from_bytes(buf[j + 4:j + 8], "little")
+        if op in (OP_READ, OP_DATA, OP_END):
+            raise RelayCollision(j)
+        if op != OP_REPLY:
+            i = j + 4
+            continue
+        count = int.from_bytes(buf[j + 12:j + 16], "little") & 0xFFFFFF
+        if count > 200000:
+            i = j + 4
+            continue
+        end = j + 16 + count * 4
+        if end > n:
+            return None
+        return end
+    return None
+
+
 def wire_to_words(raw, link_swapped=True):
     """Logical words of an IN transfer, with the idle filler removed.
 
@@ -1068,6 +1119,9 @@ class _LibusbFt601:
         self._stream = ctypes.create_string_buffer(64 * 1024)
         self._in_open = False
         self._in_left = 0
+        # Bytes that followed the previous relay trailer. The session stays
+        # armed, so they are the start of the next read, not a new transfer.
+        self._relay_tail = b""
         # Stream reads are submitted before the STREAM command, four deep,
         # so the chip is drained while the FPGA writes.
         self._order = []
@@ -1164,6 +1218,9 @@ class _LibusbFt601:
             return []
         rc, got = self._bulk(self.EP_IN, self._in, len(self._in), timeout)
         if rc == self.ERROR_TIMEOUT or got < 4:
+            # A timed-out read leaves the IN session armed, and the chip
+            # then refuses OUT. Close it before the caller writes.
+            self._abort_in()
             return []
         return wire_to_words(ctypes.string_at(self._in, got - (got % 4)),
                              link_swapped)
@@ -1231,8 +1288,13 @@ class _LibusbFt601:
         self._order = []
         self._queued = 0
 
-    def prime_stream(self, session):
-        """Arm IN and queue the reads before the FPGA is told to send."""
+    def prime_stream(self, session, depth=4):
+        """Arm IN and queue the reads before the FPGA is told to send.
+
+        ``depth`` is how many reads to post. A relay posts one: the reply
+        ends on a short packet, and cancelling the reads behind that short
+        is the gap between batches.
+        """
         self.end_read()
         length = max(int(session), self.SESSION_LEN)
         # The chip closes the session at this length. The REPLY trailer
@@ -1248,7 +1310,7 @@ class _LibusbFt601:
         self._queued = 0
         self._ensure_xfers()
         self._order = []
-        for i in range(len(self._xfer)):
+        for i in range(min(depth, len(self._xfer))):
             if self._in_left - self._queued < 4:
                 break
             if not self._submit(i, 1000):
@@ -1257,13 +1319,14 @@ class _LibusbFt601:
             self._order.append(i)
         return True
 
-    def _take_primed(self, timeout, link_swapped=True):
+    def _take_primed(self, timeout, link_swapped=True, as_bytes=False,
+                     keep_session=False):
         slot = self._order[0]
         deadline = time.monotonic() + timeout / 1000
         while self._result[slot] is None:
             left = deadline - time.monotonic()
             if left <= 0:
-                return []
+                return b"" if as_bytes else []
             self._pump(min(left, 0.05))
         status, got = self._result[slot]
         self._result[slot] = None
@@ -1277,6 +1340,11 @@ class _LibusbFt601:
             raw = ctypes.string_at(self._bufs[slot], got - (got % 4))
         if not short and self._in_open and self._submit(slot, 1000):
             self._order.append(slot)
+        elif short and keep_session:
+            # The chip closed this packet. Leave the queued reads; cancelling
+            # them is the gap between relay batches. The next prime runs
+            # only once this queue has drained.
+            self._in_open = False
         elif self._in_open:
             # A short ends the session. Keep bytes already sitting in the
             # other buffers; cancelling those transfers drops them.
@@ -1288,6 +1356,8 @@ class _LibusbFt601:
             while any(self._inflight) and time.monotonic() < deadline:
                 self._pump(0.02)
             self._abort_in()
+        if as_bytes:
+            return raw
         return wire_to_words(raw, link_swapped) if raw else []
 
     def read_continued(self, timeout, session, link_swapped=True):
@@ -1335,7 +1405,7 @@ class _LibusbFt601:
         while self.read_words(50):
             pass
 
-    def _harvest_ready(self):
+    def _harvest_ready(self, keep_session=False):
         """Copy IN buffers that already completed and keep the session fed."""
         if not self._order:
             return []
@@ -1345,11 +1415,12 @@ class _LibusbFt601:
             if not self._order or self._result[self._order[0]] is None:
                 break
             # write_fed drains a tunnel reply. Those bytes are already the dword.
-            words.extend(self._take_primed(1, link_swapped=False))
+            words.extend(self._take_primed(
+                1, link_swapped=False, keep_session=keep_session))
             self._pump(0)
         return words
 
-    def write_fed(self, data):
+    def write_fed(self, data, keep_session=False):
         """Write `data` in small pieces, draining IN between them.
 
         The reply is several times the command, and only 256 KiB of IN is
@@ -1361,11 +1432,19 @@ class _LibusbFt601:
         off = 0
         early = array.array("I")
         stalls = 0
+        depth = 1 if keep_session else 4
         buf = ctypes.create_string_buffer(blob, len(blob))
         while off < len(blob):
-            if not self._in_open and not self.prime_stream(16 << 20):
+            if not self._in_open and not self.prime_stream(16 << 20, depth):
                 return False, early
-            early.extend(self._harvest_ready())
+            # Bytes already queued are the previous reply's tail. A relay
+            # command has not been written yet, so they are not its answer.
+            if keep_session:
+                self._harvest_ready(True)
+                if not self._in_open and not self.prime_stream(16 << 20, depth):
+                    return False, early
+            else:
+                early.extend(self._harvest_ready(False))
             n = min(16 * 1024, len(blob) - off)
             rc, sent = self._bulk(
                 self.EP_OUT, ctypes.c_void_p(ctypes.addressof(buf) + off), n, 20)
@@ -1380,8 +1459,99 @@ class _LibusbFt601:
             else:
                 print(f"usb write rc={rc} n={sent}/{n} at {off}", flush=True)
                 return False, early
-            early.extend(self._harvest_ready())
+            early.extend(self._harvest_ready(keep_session))
         return True, early
+
+    def _only_pads(self, buf):
+        n = len(buf) - (len(buf) % 4)
+        for i in range(0, n, 4):
+            word = int.from_bytes(buf[i:i + 4], "little")
+            if word not in (_PAD_A, _PAD_B):
+                return False
+        return True
+
+    def _drain_preamble(self):
+        """Drop IN data that arrived before this command.
+
+        The session stays armed. Stop at a quiet poll or a buffer of filler,
+        which is the idle stream between replies. A full buffer is resubmitted.
+        """
+        for _ in range(6):
+            if not self._order:
+                break
+            chunk = self._take_primed(5, as_bytes=True, keep_session=True)
+            if not chunk or self._only_pads(chunk):
+                break
+        self._relay_tail = b""
+
+    def relay(self, wire, emit):
+        """Write raw FT601 bytes and pass each IN chunk to ``emit``.
+
+        The IN session stays armed across calls. ``emit`` receives this
+        command's USB bytes as they arrive, through the opcode-7 trailer
+        and no further. Returns True when a trailer was handed to ``emit``.
+        """
+        buf = bytearray()
+        sent = 0
+
+        def flush():
+            nonlocal sent
+            end = relay_end(buf)
+            if end is not None:
+                if end > sent:
+                    emit(bytes(buf[sent:end]))
+                return True
+            # A trailer is at least 16 bytes. Anything before that cannot
+            # be the start of one this buffer has not finished.
+            safe = len(buf) - 16
+            if safe > sent:
+                emit(bytes(buf[sent:safe]))
+                sent = safe
+            return False
+
+        try:
+            if self._in_open and self._order:
+                self._drain_preamble()
+            if not self._in_open or not self._order:
+                if not self.prime_stream(max(1 << 20, len(wire) * 8), 1):
+                    return False
+            ok, early = self.write_fed(wire, keep_session=True)
+            if early:
+                buf += early.tobytes()
+            if not ok:
+                self.end_read()
+                return False
+            if flush():
+                return True
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                # A short packet closes the chip session. Take anything
+                # already sitting in a finished buffer, then arm again.
+                # The reply is still in the FIFO.
+                if not self._in_open or not self._order:
+                    while (self._order
+                           and self._result[self._order[0]] is not None):
+                        chunk = self._take_primed(
+                            0, as_bytes=True, keep_session=True)
+                        if chunk:
+                            buf += chunk
+                        if flush():
+                            return True
+                    if not self.prime_stream(1 << 20, 1):
+                        return False
+                    continue
+                chunk = self._take_primed(50, as_bytes=True, keep_session=True)
+                if not chunk:
+                    continue
+                buf += chunk
+                if flush():
+                    return True
+            self.end_read()
+            return False
+        except RelayCollision:
+            print("ft601 relay collided with a disk message", flush=True)
+            self._relay_tail = b""
+            return False
 
     def write(self, data, n=None):
         """Write the first `n` bytes. Retry a timeout; do not exit the process.
@@ -1447,6 +1617,33 @@ _UDP8_REQ = struct.Struct("<IIII")
 UDP_CHUNK = 1400
 
 
+RELAY_MAX = 8 << 20
+# A connected plugin that sends and receives nothing for this long is closed,
+# so a stalled client cannot hold the USB session.
+RELAY_IDLE = 2.0
+# status != 0, dword count 0. The plugin fails the read and stops waiting.
+_RELAY_FAIL = struct.pack("<IIII", MAGIC, OP_REPLY, 0, 1 << 24)
+
+
+def _relay_listen(spec):
+    """TCP listener for one raw FT601 exchange at a time.
+
+    ``28475`` binds 0.0.0.0. ``127.0.0.1:28475`` binds that address.
+    """
+    if ":" in str(spec):
+        host, port = str(spec).rsplit(":", 1)
+    else:
+        host, port = "0.0.0.0", spec
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, int(port)))
+    sock.listen(1)
+    sock.setblocking(False)
+    host, port = sock.getsockname()[:2]
+    print(f"relay listening on {host}:{port}", flush=True)
+    return sock
+
+
 def _udp_socket(spec, what):
     """Bind a non-blocking UDP socket. ``PORT`` is 0.0.0.0, or ``ADDR:PORT``."""
     if ":" in spec:
@@ -1478,7 +1675,7 @@ class TunnelHub:
     ``--udp6`` and ``--udp8`` are the same two opcodes on their own datagrams.
     """
 
-    def __init__(self, tcp=None, udp6=None, udp8=None, udpraw=None):
+    def __init__(self, tcp=None, udp6=None, udp8=None, udpraw=None, relay=None):
         self.sock = None
         if tcp is not None:
             host, port = tcp.rsplit(":", 1)
@@ -1492,6 +1689,12 @@ class TunnelHub:
         self.udp6 = _udp_socket(udp6, "opcode 6") if udp6 else None
         self.udp8 = _udp_socket(udp8, "opcode 8") if udp8 else None
         self.udpraw = _udp_socket(udpraw, "raw registers") if udpraw else None
+        self.relay_listen = _relay_listen(relay) if relay else None
+        self.relay_client = None
+        self.relay_buf = bytearray()
+        self.relay_need = None
+        self.relay_wire = None
+        self.relay_active = None
         self.client = None
         self.buf = b""
         self.pending = None
@@ -1517,6 +1720,10 @@ class TunnelHub:
         for sock in (self.udp6, self.udp8, self.udpraw):
             if sock is not None:
                 sock.close()
+        self._drop_relay()
+        if self.relay_listen is not None:
+            self.relay_listen.close()
+            self.relay_listen = None
 
     def _take_client(self):
         if self.sock is None or self.client is not None:
@@ -1933,12 +2140,111 @@ class TunnelHub:
         self._take_client()
         self._read_client()
         self._read_udp()
+        self._read_relay()
+        self._expire_relay(time.monotonic())
+
+    def serve_relay(self, dev, words):
+        """Write one queued relay buffer and stream the IN bytes back.
+
+        ``words`` is unused. Disk traffic is left alone while a relay
+        client is connected; the USB session stays armed for the next batch.
+        """
+        del words
+        wire = self.relay_wire
+        self.relay_wire = None
+        fn = getattr(dev, "relay", None)
+        if fn is None:
+            print("ft601 relay is not available on this usb backend", flush=True)
+            self._send_relay_bytes(_RELAY_FAIL)
+            return
+        ok = fn(wire, self._send_relay_bytes)
+        if not ok:
+            self._send_relay_bytes(_RELAY_FAIL)
+
+    def _drop_relay(self):
+        if self.relay_client is not None:
+            self.relay_client.close()
+            self.relay_client = None
+        self.relay_buf = bytearray()
+        self.relay_need = None
+        self.relay_wire = None
+        self.relay_active = None
+
+    def _touch_relay(self):
+        self.relay_active = time.monotonic()
+
+    def _expire_relay(self, now):
+        """Close a plugin that has stopped sending and stopped reading."""
+        if self.relay_client is None or self.relay_wire is not None:
+            return
+        if self.relay_active is None or now - self.relay_active < RELAY_IDLE:
+            return
+        print("ft601 relay client idle, dropped", flush=True)
+        self._drop_relay()
+
+    def _send_relay_bytes(self, blob):
+        """Write raw reply bytes. The plugin reads until the trailer."""
+        if self.relay_client is None or not blob:
+            return
+        try:
+            self.relay_client.settimeout(2)
+            self.relay_client.sendall(blob)
+            self.relay_client.setblocking(False)
+        except OSError:
+            self._drop_relay()
+            return
+        self._touch_relay()
+
+    def _read_relay(self):
+        if self.relay_listen is None or self.relay_wire is not None:
+            return
+        if self.relay_client is None:
+            try:
+                client, _addr = self.relay_listen.accept()
+            except BlockingIOError:
+                return
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            client.setblocking(False)
+            self.relay_client = client
+            self.relay_buf = bytearray()
+            self.relay_need = None
+            self._touch_relay()
+        try:
+            chunk = self.relay_client.recv(256 * 1024)
+        except BlockingIOError:
+            return
+        if not chunk:
+            self._drop_relay()
+            return
+        self._touch_relay()
+        self.relay_buf += chunk
+        if self.relay_need is None and len(self.relay_buf) >= 4:
+            n = struct.unpack_from("<I", self.relay_buf)[0]
+            if n < 16 or n > RELAY_MAX:
+                self._drop_relay()
+                return
+            self.relay_need = 4 + n
+        if self.relay_need is not None and len(self.relay_buf) >= self.relay_need:
+            self.relay_wire = bytes(self.relay_buf[4:self.relay_need])
+            del self.relay_buf[:self.relay_need]
+            self.relay_need = None
 
 
-def serve(dev, image, tunnel=None):
+def _stopped(stop):
+    return stop is not None and stop.is_set()
+
+
+def serve(dev, image, tunnel=None, stop=None):
+    """Answer disk reads until the FT601 drops or `stop` is set.
+
+    `stop` is a threading.Event. The loop notices it between USB reads, so
+    a caller waiting in stop() returns after the transfer already in flight.
+    """
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
     while not dev.write(hello):
+        if _stopped(stop):
+            return
         time.sleep(0.2)
     where = "mapped" if isinstance(image, DiskImage) else "resident"
     note = ""
@@ -1958,9 +2264,13 @@ def serve(dev, image, tunnel=None):
     recent = collections.deque(maxlen=RECENT_WRITES)
     odd = []
     asked = [False]
-    if hasattr(signal, "SIGUSR1"):
+    # signal() is only legal on the main thread. A DiskServer thread skips it.
+    if (threading.current_thread() is threading.main_thread()
+            and hasattr(signal, "SIGUSR1")):
         signal.signal(signal.SIGUSR1, lambda signum, frame: asked.__setitem__(0, True))
     while True:
+        if _stopped(stop):
+            return
         # A tunnel reply can sit in front of a disk burst, or inside one
         # if the two directions met in the same read. Take it before the
         # disk parser, and again from whatever take_burst steps over.
@@ -2032,10 +2342,29 @@ def serve(dev, image, tunnel=None):
                 # The reply was just handed to the client, so the next
                 # round may already be sitting on the socket.
                 tunnel.poll()
+                if (tunnel.relay_wire is not None and tunnel.waiting is None
+                        and tunnel.stream is None):
+                    tunnel.serve_relay(dev, words)
+                    continue
                 if tunnel.ready(words, now):
                     tunnel.send(dev)
                 if tunnel.stream is not None:
                     continue
+            # A relay client keeps the IN session armed. read_words aborts
+            # that session, so the disk read waits until the client leaves.
+            if tunnel is not None and tunnel.relay_client is not None:
+                try:
+                    select.select([tunnel.relay_client], [], [], 0.02)
+                except (OSError, ValueError):
+                    pass
+                continue
+            # The relay left the IN session armed. Drop what it already
+            # queued before the disk parser reads the pipe.
+            if getattr(dev, "_order", None):
+                drop = getattr(dev, "_drain_preamble", None)
+                if drop is not None:
+                    drop()
+                dev.end_read()
             new = dev.read_words(dev.TIMEOUT_MS)
             now = time.monotonic()
             if asked[0]:
@@ -2104,6 +2433,98 @@ def open_ft601(libname, wait=False):
             time.sleep(0.5)
 
 
+class DiskServer:
+    """Disk server on a background thread.
+
+    start() claims the FT601 and serves until stop(). stop() waits for the
+    thread to finish the USB transfer already in progress and then releases
+    the chip, so another program can open it.
+    """
+
+    def __init__(self, image, *, load=False, lib="libftd3xx.so",
+                 tunnel=None, udp6=None, udp8=None, udpraw=None, relay=None):
+        self._image_path = image
+        self._load = load
+        self._lib = lib
+        self._tunnel_addr = tunnel
+        self._udp6 = udp6
+        self._udp8 = udp8
+        self._udpraw = udpraw
+        self._relay = relay
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._dev = None
+        self._image = None
+        self._tunnel = None
+        self.error = None
+
+    @property
+    def running(self):
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    def start(self):
+        """Open the image and the FT601, then serve on a thread."""
+        with self._lock:
+            if self.running:
+                raise RuntimeError("disk server is already running")
+            self._stop.clear()
+            self.error = None
+            self._image = load_image(self._image_path) if self._load else open_image(self._image_path)
+            self._tunnel = None
+            if (self._tunnel_addr or self._udp6 or self._udp8 or self._udpraw
+                    or self._relay):
+                self._tunnel = TunnelHub(
+                    self._tunnel_addr, self._udp6, self._udp8, self._udpraw,
+                    self._relay)
+            try:
+                self._dev = open_ft601(self._lib, wait=False)
+            except BaseException:
+                self._release()
+                raise
+            self._thread = threading.Thread(
+                target=self._run, name="nvme-ft601", daemon=False)
+            self._thread.start()
+
+    def stop(self, timeout=30):
+        """Ask the thread to leave and wait until the FT601 is closed.
+
+        Raises TimeoutError if the thread is still in a transfer when
+        `timeout` seconds have passed. The chip stays claimed in that case.
+        """
+        with self._lock:
+            self._stop.set()
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                raise TimeoutError("disk server did not stop")
+        with self._lock:
+            self._thread = None
+            self._release()
+
+    def _run(self):
+        try:
+            serve(self._dev, self._image, self._tunnel, stop=self._stop)
+        except Ft601Lost as exc:
+            self.error = exc
+        except Exception as exc:
+            self.error = exc
+        finally:
+            dev, self._dev = self._dev, None
+            if dev is not None:
+                dev.close()
+
+    def _release(self):
+        tunnel, self._tunnel = self._tunnel, None
+        image, self._image = self._image, None
+        if tunnel is not None:
+            tunnel.close()
+        if image is not None:
+            image.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("image", help="Plain disk image file")
@@ -2119,11 +2540,13 @@ def main():
                         help="UDP port for opcode 8. Binds 0.0.0.0, or ADDR:PORT")
     parser.add_argument("--udpraw", metavar="PORT",
                         help="UDP port for raw PCILeech register frames. Binds 0.0.0.0, or ADDR:PORT")
+    parser.add_argument("--relay", metavar="PORT",
+                        help="TCP port for raw FT601 relay, e.g. 28475. Binds 0.0.0.0, or ADDR:PORT")
     args = parser.parse_args()
     image = load_image(args.image) if args.load else open_image(args.image)
     tunnel = None
-    if args.tunnel or args.udp6 or args.udp8 or args.udpraw:
-        tunnel = TunnelHub(args.tunnel, args.udp6, args.udp8, args.udpraw)
+    if args.tunnel or args.udp6 or args.udp8 or args.udpraw or args.relay:
+        tunnel = TunnelHub(args.tunnel, args.udp6, args.udp8, args.udpraw, args.relay)
     dev = None
     reconnect = False
     try:
