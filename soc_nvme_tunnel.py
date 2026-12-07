@@ -9,6 +9,9 @@
 import os
 import argparse
 
+from migen import *
+from migen.genlib.cdc import MultiReg
+
 from gateware.ft601 import FT601Sync
 from gateware.ft601_link import FT601CpuLink
 from gateware.disk_read_dma import DiskReadDMA
@@ -71,6 +74,46 @@ class SoCNVMeTunnel(SoCNVMeSquirrel):
             # the read timeout above is what lets a slice of it land before
             # the reply takes the bus.
             self.usb_phy.hold_read.eq(disk_dma.active),
+        ]
+        self._keep_bus_master(pcie_phy)
+
+    def _keep_bus_master(self, pcie_phy):
+        """Keep Command[Bus Master] set while the link is up.
+
+        The core drops memory reads while that bit is clear. The PCILeech
+        image writes it once after link-up. This image is an NVMe endpoint,
+        and the driver clears the bit when it gives up on CSTS.RDY, which is
+        what a boot with no HELLO is supposed to do. Write the low command
+        byte back to memory-space plus bus-master whenever the bit falls.
+        The status half of the dword is left alone.
+        """
+        bme = Signal()
+        link = Signal()
+        self.specials += [
+            MultiReg(pcie_phy._bus_master_enable.status, bme, "pcie"),
+            MultiReg(pcie_phy._link_status.fields.status, link, "pcie"),
+        ]
+        # ~8 ms at the 125 MHz user clock. Long enough that this is not a
+        # write on every host config access, short enough that a cleared
+        # bit is back before a dump times out.
+        timer = Signal(20)
+        pulse = Signal()
+        self.sync.pcie += [
+            pulse.eq(0),
+            If(~link | bme,
+                timer.eq(0),
+            ).Elif(timer != (1 << 20) - 1,
+                timer.eq(timer + 1),
+            ).Else(
+                pulse.eq(1),
+                timer.eq(0),
+            ),
+        ]
+        self.comb += [
+            pcie_phy.cfg_mgmt_dwaddr.eq(1),
+            pcie_phy.cfg_mgmt_di.eq(0x00000006),
+            pcie_phy.cfg_mgmt_byte_en.eq(0x1),
+            pcie_phy.cfg_mgmt_wr_en.eq(pulse),
         ]
 
 
