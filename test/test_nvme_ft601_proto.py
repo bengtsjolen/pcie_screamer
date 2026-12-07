@@ -23,7 +23,7 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                register_frames, swap_words, take_burst,
                                tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
                                wire_to_words, DiskServer, RelayCollision, TunnelHub,
-                               RELAY_IDLE, relay_end)
+                               RELAY_IDLE, probe_gateware, relay_end)
 
 
 def _leechcore_mrd(addr, nwords, tag):
@@ -533,6 +533,44 @@ class StopTests(unittest.TestCase):
 
     def test_stop_before_start_is_idle(self):
         DiskServer("disk.img").stop()
+
+
+class _ProbeDevice:
+    def __init__(self, reads):
+        self.reads = list(reads)
+        self.written = []
+        self.ended = 0
+
+    def write(self, data, n=None):
+        self.written.append(bytes(data[:n] if n is not None else data))
+        return True
+
+    def read_words(self, timeout, link_swapped=True):
+        if not self.reads:
+            return []
+        return self.reads.pop(0)
+
+    def end_read(self):
+        self.ended += 1
+
+
+class ProbeTests(unittest.TestCase):
+    def test_core_magic_is_pcileech_and_the_session_is_closed(self):
+        dev = _ProbeDevice([[], [0x0000AB89]])
+        self.assertEqual(probe_gateware(dev), "pcileech")
+        self.assertEqual(dev.written, [bytes((0x00, 0x00, 0x00, 0x00,
+                                               0x00, 0x00, 0x13, 0x77))])
+        self.assertGreaterEqual(dev.ended, 2)
+
+    def test_pads_and_silence_are_the_nvme_image(self):
+        dev = _ProbeDevice([[], [], []])
+        self.assertEqual(probe_gateware(dev), "nvme")
+        self.assertEqual(len(dev.written), 1)
+        self.assertGreaterEqual(dev.ended, 2)
+
+    def test_a_byte_swapped_magic_still_names_pcileech(self):
+        dev = _ProbeDevice([[], [0x89AB0000]])
+        self.assertEqual(probe_gateware(dev), "pcileech")
 
 
 class RelayTests(unittest.TestCase):

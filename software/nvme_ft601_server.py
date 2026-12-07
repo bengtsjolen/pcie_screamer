@@ -93,6 +93,7 @@ Usage:
     software/nvme_ft601_server.py --udp6 7786 --udp8 7788 disk.img
     software/nvme_ft601_server.py --udpraw 28474 disk.img
     software/nvme_ft601_server.py --relay 28475 disk.img
+    software/nvme_ft601_server.py --probe
 
 Another program can claim and release the same chip::
 
@@ -2409,6 +2410,53 @@ def serve(dev, image, tunnel=None, stop=None):
         sent += n
 
 
+# One PCILeech v4 read of core read-only register 0. Data and mask are zero,
+# the address is 0, and the flags byte is the read bit plus destination core.
+# The write bit is clear, so neither image changes a register. PCILeech
+# answers with magic 0xab89. These two words are not the NVMe header magic,
+# so that image drains them and sends nothing back.
+_CORE_READ = bytes((0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x77))
+_CORE_MAGIC = 0xAB89
+
+
+def _sees_core_magic(words):
+    """True when a reply word carries the PCILeech core magic."""
+    pair = b"\x89\xab"
+    flipped = b"\xab\x89"
+    for word in words:
+        raw = int(word).to_bytes(4, "little")
+        if pair in raw or flipped in raw:
+            return True
+    return False
+
+
+def probe_gateware(dev, timeout=50):
+    """Return ``pcileech`` or ``nvme`` for the gateware on this FT601.
+
+    The IN session is closed before the command and again before returning,
+    including when the NVMe image answers with idle pads. An armed IN session
+    is what makes the chip refuse the next OUT.
+    """
+    end = getattr(dev, "end_read", None)
+    # Drop a reply already sitting in the pipe, then close that session so
+    # the command below is not stuck behind it.
+    dev.read_words(timeout)
+    if end is not None:
+        end()
+    if not dev.write(_CORE_READ):
+        if end is not None:
+            end()
+        raise RuntimeError("ft601 probe write failed")
+    try:
+        for _ in range(2):
+            if _sees_core_magic(dev.read_words(timeout)):
+                return "pcileech"
+        return "nvme"
+    finally:
+        if end is not None:
+            end()
+
+
 def open_ft601(libname, wait=False):
     """Open the FT601. The first attempt exits if it is absent.
 
@@ -2527,7 +2575,7 @@ class DiskServer:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("image", help="Plain disk image file")
+    parser.add_argument("image", nargs="?", help="Plain disk image file")
     parser.add_argument("--load", action="store_true",
                         help="Read the image into memory instead of mapping it")
     parser.add_argument("--lib", default="libftd3xx.so",
@@ -2542,7 +2590,18 @@ def main():
                         help="UDP port for raw PCILeech register frames. Binds 0.0.0.0, or ADDR:PORT")
     parser.add_argument("--relay", metavar="PORT",
                         help="TCP port for raw FT601 relay, e.g. 28475. Binds 0.0.0.0, or ADDR:PORT")
+    parser.add_argument("--probe", action="store_true",
+                        help="Print pcileech or nvme for the loaded gateware, then exit")
     args = parser.parse_args()
+    if args.probe:
+        dev = open_ft601(args.lib, wait=False)
+        try:
+            print(probe_gateware(dev), flush=True)
+        finally:
+            dev.close()
+        return
+    if not args.image:
+        parser.error("the following arguments are required: image")
     image = load_image(args.image) if args.load else open_image(args.image)
     tunnel = None
     if args.tunnel or args.udp6 or args.udp8 or args.udpraw or args.relay:
