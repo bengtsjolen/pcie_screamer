@@ -14,7 +14,8 @@ from migen import *
 from litex.soc.interconnect import stream
 from litepcie.common import request_layout, completion_layout
 
-from gateware.ft601_tunnel import FT_OP_REPLY, FT_OP_STREAM, FT_OP_TUNNEL, ST_OK, Ft601Tunnel
+from gateware.ft601_tunnel import (
+    FT_OP_REPLY, FT_OP_STREAM, FT_OP_TUNNEL, ST_OK, ST_PCIE, Ft601Tunnel)
 from gateware.ft601_link import FT601CpuLink
 from gateware.disk_read_dma import FT_MAGIC, FT_PAD
 from litex.soc.cores.usb_fifo import phy_description
@@ -345,6 +346,41 @@ class TestFt601Tunnel(unittest.TestCase):
         data = list(range(0x2000 >> 2, (0x2000 >> 2) + 32))
         self.assertEqual(tx[:40], _to_link(_records(data, 0, 128, 0)))
         self.assertEqual(tx[40:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x82, 0]))
+
+    def test_a_read_with_no_completion_still_replies(self):
+        """PCIe accepts the read and never completes it. The timeout still
+        ends in an opcode-7 trailer, with the PCIe status set."""
+        dut = self.dut
+        port = self.ep.crossbar.port
+        beats = pcileech_beats(tlp_mrd(0x01000000, 32))
+        msg = [FT_MAGIC, FT_OP_TUNNEL, 0x5A, len(beats)] + beats
+        tx = []
+        taken = []
+
+        def host():
+            yield dut.tx_ready.eq(1)
+            yield from _send(dut, msg)
+            for _ in range(4000):
+                yield
+
+        def pcie():
+            for _ in range(4000):
+                if (not taken and (yield port.source.valid)
+                        and not (yield port.source.we)):
+                    taken.append(1)
+                    yield port.source.ready.eq(1)
+                else:
+                    yield port.source.ready.eq(0)
+                yield
+
+        def watch():
+            yield from _beats(dut.tx_valid, dut.tx_ready, dut.tx_data, tx, 4000)
+
+        _run(dut, [host(), pcie(), watch()])
+        self.assertTrue(taken)
+        fail = (ST_PCIE & 0xFF) << 24
+        self.assertEqual(tx[:40], _to_link([0] * 40))
+        self.assertEqual(tx[40:], _to_link([FT_MAGIC, FT_OP_REPLY, 0x5A, fail]))
 
     def test_a_zero_length_read_is_1024_dwords(self):
         dut = self.dut

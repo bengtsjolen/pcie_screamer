@@ -403,9 +403,11 @@ class TunnelEngine(Module):
                 ]
             body = [
                 port.sink.ready.eq(((skid_n == 0) & comp_on & ~abort & ~emit_hdr) |
-                                   (abort & (rst_cnt < 8))),
-                If(abort & (rst_cnt < 8),
-                    self.ctrl_rst.eq(1),
+                                   (abort & (rst_cnt != 7))),
+                # rst_cnt is three bits, so it stops at 7, the same count the
+                # reset state uses. Waiting for 8 left the fail reply in R_WAIT.
+                If(abort & (rst_cnt != 7),
+                    self.ctrl_rst.eq(rst_cnt < 4),
                     NextValue(rst_cnt, rst_cnt + 1),
                     NextValue(skid_n, 0),
                     NextValue(comp_on, 0),
@@ -483,7 +485,7 @@ class TunnelEngine(Module):
                     NextValue(hdr_kind, 0),
                     NextValue(pcount, 0),
                     NextValue(comp_on, 1),
-                ).Elif(do_pad & abort & (rst_cnt >= 8) & (skid_n == 0) &
+                ).Elif(do_pad & abort & (rst_cnt == 7) & (skid_n == 0) &
                        (outstanding == 0) & (issue_left == 0) &
                        (pushed < wire_need) & sfifo.writable,
                     *pad,
@@ -769,7 +771,7 @@ class TunnelEngine(Module):
         usb.act("R_WAIT",
             *pipe(True, True),
             If((issue_left == 0) & (outstanding == 0) & (skid_n == 0) &
-               (pushed == wire_need) & (~abort | (rst_cnt >= 8)),
+               (pushed == wire_need) & (~abort | (rst_cnt == 7)),
                 If(need == 0,
                     NextValue(reply_n, 0),
                     NextValue(reply_i, 0),
