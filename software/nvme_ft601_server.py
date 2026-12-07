@@ -1422,45 +1422,28 @@ class _LibusbFt601:
         return words
 
     def write_fed(self, data, keep_session=False):
-        """Write `data` in small pieces, draining IN between them.
+        """Write `data` with the IN session closed.
 
-        The reply is several times the command, and only 256 KiB of IN is
-        posted at a time. A write that waits for the whole chunk to land
-        fills those reads, the FPGA stops, and the write never returns to
-        post more. A short timeout comes back so the reads can be refilled.
+        Idle filler keeps an open IN session full, and the chip then refuses
+        OUT. A 40-byte probe never lands while that session is armed. The
+        command goes out first. The caller arms IN for the reply afterwards.
         """
+        del keep_session
         blob = bytes(data)
         off = 0
         early = array.array("I")
-        stalls = 0
-        depth = 1 if keep_session else 4
         buf = ctypes.create_string_buffer(blob, len(blob))
+        self.end_read()
         while off < len(blob):
-            if not self._in_open and not self.prime_stream(16 << 20, depth):
-                return False, early
-            # Bytes already queued are the previous reply's tail. A relay
-            # command has not been written yet, so they are not its answer.
-            if keep_session:
-                self._harvest_ready(True)
-                if not self._in_open and not self.prime_stream(16 << 20, depth):
-                    return False, early
-            else:
-                early.extend(self._harvest_ready(False))
             n = min(16 * 1024, len(blob) - off)
             rc, sent = self._bulk(
-                self.EP_OUT, ctypes.c_void_p(ctypes.addressof(buf) + off), n, 20)
+                self.EP_OUT, ctypes.c_void_p(ctypes.addressof(buf) + off), n, 1000)
             if sent:
                 off += sent
-                stalls = 0
-            elif rc == self.ERROR_TIMEOUT:
-                stalls += 1
-                if stalls > 100:
-                    print(f"usb write stalled at {off}/{len(blob)}", flush=True)
-                    return False, early
-            else:
-                print(f"usb write rc={rc} n={sent}/{n} at {off}", flush=True)
-                return False, early
-            early.extend(self._harvest_ready(keep_session))
+                continue
+            self.end_read()
+            print(f"usb write stalled at {off}/{len(blob)} rc={rc}", flush=True)
+            return False, early
         return True, early
 
     def _only_pads(self, buf):
@@ -1511,11 +1494,8 @@ class _LibusbFt601:
             return False
 
         try:
-            if self._in_open and self._order:
-                self._drain_preamble()
-            if not self._in_open or not self._order:
-                if not self.prime_stream(max(1 << 20, len(wire) * 8), 1):
-                    return False
+            # The command is written with IN closed. Filler would hold an
+            # armed session open and the chip would refuse these bytes.
             ok, early = self.write_fed(wire, keep_session=True)
             if early:
                 buf += early.tobytes()
@@ -2050,10 +2030,13 @@ class TunnelHub:
             return
         if self.pending_stream is not None:
             cookie, addr, count, self.reply_to = self.pending_stream
+            end = getattr(dev, "end_read", None)
+            if end is not None:
+                end()
+            dev.write(swap_words(pack_stream(cookie, addr, count)))
             prime = getattr(dev, "prime_stream", None)
             if prime is not None:
-                prime(max(count * 8, 64 * 1024))
-            dev.write(swap_words(pack_stream(cookie, addr, count)))
+                prime(max(count * 8, 64 * 1024), 1)
             self.stream = {"cookie": cookie, "count": count, "got": 0,
                            "first": 0, "t0": time.perf_counter(),
                            "reply_to": self.reply_to}
@@ -2067,15 +2050,14 @@ class TunnelHub:
             self.pending = None
             self.quiet_since = None
             return
-        if expect >= 256:
-            prime = getattr(dev, "prime_stream", None)
-            if prime is not None:
-                # Two bytes of session per payload byte, so the trailer
-                # still fits when the read is several megabytes.
-                prime(max(expect * 8, 64 * 1024))
         blob = swap_words(pack_tunnel(cookie, payload))
         early = array.array("I")
         t0 = time.perf_counter()
+        # OUT while IN is closed. Arming first lets the idle filler hold
+        # the chip, and the command never leaves the host.
+        end = getattr(dev, "end_read", None)
+        if end is not None:
+            end()
         fed = getattr(dev, "write_fed", None) if expect >= 256 else None
         if fed is not None:
             ok, early = fed(blob)
@@ -2086,6 +2068,12 @@ class TunnelHub:
                 return
         else:
             dev.write(blob)
+        prime = getattr(dev, "prime_stream", None)
+        if prime is not None:
+            # Two bytes of session per payload byte, so the trailer still
+            # fits when the read is several megabytes. One posted read:
+            # cancelling the ones behind a short packet is the gap.
+            prime(max((expect or 1) * 8, 64 * 1024), 1)
         self.stream = {"cookie": cookie, "count": expect, "got": 0,
                        "first": 0, "keep": array.array("I"), "early": early, "t0": t0,
                        "reply_to": self.reply_to}
