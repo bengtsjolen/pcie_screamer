@@ -107,6 +107,7 @@ import array
 import collections
 import ctypes
 import mmap
+import os
 import select
 import signal
 import socket
@@ -114,6 +115,7 @@ import struct
 import sys
 import threading
 import time
+import zlib
 
 MAGIC = 0x314D564E
 OP_HELLO = 1
@@ -856,6 +858,134 @@ class RelayCollision(Exception):
 _MAGIC_BYTES = struct.pack("<I", MAGIC)
 
 
+def relay_memory_ops(wire):
+    """Memory reads and writes inside one relay command.
+
+    Each item is ``(kind, addr, dwords, expect)``. ``expect`` is how many
+    reply dwords that op contributes before the trailer. ``None`` when the
+    bytes are not an opcode-6 command the gateware accepts.
+    """
+    if len(wire) < 16 or len(wire) % 4:
+        return None
+    words = array.array("I")
+    words.frombytes(wire)
+    words.byteswap()
+    if int(words[0]) != MAGIC or int(words[1]) != OP_TUNNEL:
+        return None
+    nbeats = int(words[3])
+    if nbeats != len(words) - 4 or nbeats < 2 or nbeats % 2:
+        return None
+    if nbeats > TUNNEL_MAX_WORDS:
+        return None
+    beats = words[4:]
+    ops = []
+    cur = []
+    saw_last = False
+    for i in range(0, nbeats, 2):
+        data, flags = int(beats[i]), int(beats[i + 1])
+        if (flags >> 24) != 0x77 or ((flags >> 16) & 3) != 0:
+            return None
+        cur.append(data)
+        saw_last = bool(flags & (1 << 18))
+        if not saw_last:
+            if len(cur) >= 36:
+                return None
+            continue
+        ftype, length = _tlp_fields(cur[0])
+        if ftype in (0x00, 0x20):
+            hdr = 4 if ftype == 0x20 else 3
+            if length == 0:
+                length = 1024
+            if length > 1024 or len(cur) != hdr:
+                return None
+            if ftype == 0x20:
+                addr = (_bswap32(cur[2]) << 32) | _bswap32(cur[3])
+            else:
+                addr = _bswap32(cur[2])
+            if _records_on_fpga(addr, length):
+                expect = (length // 32) * 40
+            else:
+                expect = length
+            ops.append(("read", addr, length, expect))
+        elif ftype in (0x40, 0x60):
+            hdr = 4 if ftype == 0x60 else 3
+            if length < 1 or length > 32 or len(cur) != hdr + length:
+                return None
+            if ftype == 0x60:
+                addr = (_bswap32(cur[2]) << 32) | _bswap32(cur[3])
+            else:
+                addr = _bswap32(cur[2])
+            ops.append(("write", addr, length, 0))
+        else:
+            return None
+        cur = []
+    if cur or not saw_last:
+        return None
+    return ops
+
+
+def relay_payload(buf):
+    """``(status, words)`` in front of the opcode-7 trailer, pads removed.
+
+    ``None`` when the trailer is not in ``buf`` yet. A memory reply carries
+    its dwords before a trailer whose count is 0.
+    """
+    try:
+        end = relay_end(buf)
+    except RelayCollision:
+        return None
+    if end is None:
+        return None
+    status = int.from_bytes(buf[end - 4:end], "little")
+    count = status & 0xFFFFFF
+    status >>= 24
+    if count:
+        body = buf[end - count * 4:end]
+    else:
+        body = buf[:end - 16]
+    words = array.array("I")
+    words.frombytes(body[:len(body) - (len(body) % 4)])
+    kept = array.array("I", (w for w in words if w not in (_PAD_A, _PAD_B)))
+    return status, kept
+
+
+def relay_trace_lines(wire, buf, reason):
+    """One line per memory op, plus a result line when the reply is short.
+
+    The crc covers the reply dwords of that op, including a framed read's
+    record headers. Two dumps of a quiet page share a crc. A short reply
+    is not sliced, so a later page is not given an earlier page's bytes.
+    """
+    ops = relay_memory_ops(wire)
+    if ops is None:
+        return [f"relay undecoded reason={reason} wire={len(wire)}"]
+    view = relay_payload(buf)
+    if view is None:
+        status, got = "-", 0
+        payload = array.array("I")
+    else:
+        status, payload = view
+        got = len(payload)
+    expect = sum(op[3] for op in ops)
+    lines = []
+    if got == expect:
+        offset = 0
+        for kind, addr, dwords, n in ops:
+            chunk = payload[offset:offset + n]
+            crc = zlib.crc32(chunk.tobytes()) & 0xFFFFFFFF
+            lines.append(
+                f"relay {kind} addr=0x{addr:x} dwords={dwords} "
+                f"words={n}/{n} status={status} crc={crc:08x} {reason}")
+            offset += n
+        return lines
+    lines.append(
+        f"relay result reason={reason} status={status} words={got}/{expect}")
+    for kind, addr, dwords, n in ops:
+        lines.append(
+            f"relay ask {kind} addr=0x{addr:x} dwords={dwords} expect={n}")
+    return lines
+
+
 def relay_end(buf):
     """Byte index just past the opcode-7 trailer, or None if it is incomplete.
 
@@ -1477,6 +1607,12 @@ class _LibusbFt601:
         """
         buf = bytearray()
         sent = 0
+        profile = os.environ.get("NVME_PROFILE") == "1"
+        t0 = time.perf_counter()
+        write_ms = 0.0
+        primes = []
+        chunks = []
+        reason = "error"
 
         def flush():
             nonlocal sent
@@ -1496,13 +1632,17 @@ class _LibusbFt601:
         try:
             # The command is written with IN closed. Filler would hold an
             # armed session open and the chip would refuse these bytes.
+            t_w = time.perf_counter()
             ok, early = self.write_fed(wire, keep_session=True)
+            write_ms = (time.perf_counter() - t_w) * 1000
             if early:
                 buf += early.tobytes()
             if not ok:
+                reason = "write"
                 self.end_read()
                 return False
             if flush():
+                reason = "early"
                 return True
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
@@ -1512,27 +1652,79 @@ class _LibusbFt601:
                 if not self._in_open or not self._order:
                     while (self._order
                            and self._result[self._order[0]] is not None):
+                        t_c = time.perf_counter()
                         chunk = self._take_primed(
                             0, as_bytes=True, keep_session=True)
+                        if profile and chunk:
+                            chunks.append((
+                                (time.perf_counter() - t0) * 1000,
+                                len(chunk),
+                                self._only_pads(chunk),
+                                (time.perf_counter() - t_c) * 1000,
+                            ))
                         if chunk:
                             buf += chunk
                         if flush():
+                            reason = "trailer"
                             return True
+                    t_p = time.perf_counter()
                     if not self.prime_stream(1 << 20, 1):
+                        reason = "prime"
                         return False
+                    if profile:
+                        primes.append((time.perf_counter() - t_p) * 1000)
                     continue
+                t_c = time.perf_counter()
                 chunk = self._take_primed(50, as_bytes=True, keep_session=True)
+                wait_ms = (time.perf_counter() - t_c) * 1000
                 if not chunk:
+                    if profile:
+                        chunks.append(((time.perf_counter() - t0) * 1000, 0, True, wait_ms))
                     continue
+                if profile:
+                    chunks.append((
+                        (time.perf_counter() - t0) * 1000,
+                        len(chunk),
+                        self._only_pads(chunk),
+                        wait_ms,
+                    ))
                 buf += chunk
                 if flush():
+                    reason = "trailer"
                     return True
             self.end_read()
+            reason = "timeout"
             return False
         except RelayCollision:
+            reason = "collision"
             print("ft601 relay collided with a disk message", flush=True)
             self._relay_tail = b""
             return False
+        finally:
+            if profile:
+                elapsed = (time.perf_counter() - t0) * 1000
+                nbytes = sum(c[1] for c in chunks)
+                npad = sum(1 for c in chunks if c[1] and c[2])
+                nother = sum(1 for c in chunks if c[1] and not c[2])
+                waits = [c[3] for c in chunks]
+                prime_sum = sum(primes)
+                print(
+                    f"relay profile {reason} total={elapsed:.1f}ms "
+                    f"write={write_ms:.3f}ms "
+                    f"primes={len(primes)} prime_sum={prime_sum:.2f}ms "
+                    f"prime_max={(max(primes) if primes else 0):.3f}ms "
+                    f"chunks={len(chunks)} bytes={nbytes} "
+                    f"pad_chunks={npad} other_chunks={nother} "
+                    f"chunk_wait_sum={(sum(waits) if waits else 0):.1f}ms "
+                    f"chunk_wait_max={(max(waits) if waits else 0):.3f}ms "
+                    f"first={(chunks[0][0] if chunks else 0):.3f}ms "
+                    f"last={(chunks[-1][0] if chunks else 0):.3f}ms "
+                    f"wire={len(wire)}",
+                    flush=True,
+                )
+            if os.environ.get("NVME_RELAY_TRACE") == "1":
+                print("\n".join(relay_trace_lines(wire, buf, reason)),
+                      flush=True)
 
     def write(self, data, n=None):
         """Write the first `n` bytes. Retry a timeout; do not exit the process.
@@ -1675,6 +1867,7 @@ class TunnelHub:
         self.relay_buf = bytearray()
         self.relay_need = None
         self.relay_wire = None
+        self._relay_queued_at = None
         self.relay_active = None
         self.client = None
         self.buf = b""
@@ -2140,7 +2333,12 @@ class TunnelHub:
         """
         del words
         wire = self.relay_wire
+        queued = self._relay_queued_at
         self.relay_wire = None
+        self._relay_queued_at = None
+        if os.environ.get("NVME_PROFILE") == "1" and queued is not None:
+            print(f"relay queue {(time.perf_counter() - queued) * 1000:.3f} ms "
+                  f"wire={len(wire)}", flush=True)
         fn = getattr(dev, "relay", None)
         if fn is None:
             print("ft601 relay is not available on this usb backend", flush=True)
@@ -2157,6 +2355,7 @@ class TunnelHub:
         self.relay_buf = bytearray()
         self.relay_need = None
         self.relay_wire = None
+        self._relay_queued_at = None
         self.relay_active = None
 
     def _touch_relay(self):
@@ -2215,6 +2414,7 @@ class TunnelHub:
             self.relay_need = 4 + n
         if self.relay_need is not None and len(self.relay_buf) >= self.relay_need:
             self.relay_wire = bytes(self.relay_buf[4:self.relay_need])
+            self._relay_queued_at = time.perf_counter()
             del self.relay_buf[:self.relay_need]
             self.relay_need = None
 

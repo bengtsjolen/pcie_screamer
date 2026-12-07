@@ -18,6 +18,7 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                logical_to_wire, memory_request, _bswap32,
                                _is_inactivity_arm,
                                open_image, pack_data,
+                               relay_memory_ops, relay_payload, relay_trace_lines,
                                pack_hello, pack_reg, pack_replies, pack_tunnel,
                                parse_header, pcileech_beats, pop_reply,
                                register_frames, swap_words, take_burst,
@@ -621,6 +622,33 @@ class RelayTests(unittest.TestCase):
             hub.close()
         self.assertEqual(seen["wire"], payload)
         self.assertEqual(body, expect)
+
+    def test_a_relay_trace_names_each_read_and_its_reply(self):
+        addr = 0x12200000
+        beats = pcileech_beats(tlp_mrd(addr, 1024))
+        beats += pcileech_beats(tlp_mrd(addr + 0x1000, 256))
+        wire = swap_words(pack_tunnel(1, beats))
+        ops = relay_memory_ops(wire)
+        self.assertEqual(ops, [
+            ("read", addr, 1024, 1280),
+            ("read", addr + 0x1000, 256, 320),
+        ])
+        payload = array("I", range(1280 + 320))
+        trailer = struct.pack("<IIII", MAGIC, OP_REPLY, 9, 0)
+        pad = struct.pack("<I", 0x66665555)
+        blob = payload.tobytes() + pad + trailer
+        status, words = relay_payload(blob)
+        self.assertEqual(status, 0)
+        self.assertEqual(list(words), list(payload))
+        lines = relay_trace_lines(wire, blob, "trailer")
+        self.assertEqual(len(lines), 2)
+        self.assertIn(f"addr=0x{addr:x} dwords=1024 words=1280/1280", lines[0])
+        self.assertIn("status=0", lines[0])
+        self.assertIn(f"addr=0x{addr + 0x1000:x} dwords=256 words=320/320", lines[1])
+        short = relay_trace_lines(wire, payload.tobytes()[:64] + trailer, "trailer")
+        self.assertTrue(short[0].startswith("relay result"))
+        self.assertIn("words=16/1600", short[0])
+        self.assertEqual(len(short), 3)
 
     def test_a_quiet_relay_client_is_dropped(self):
         hub = TunnelHub(relay="127.0.0.1:0")
