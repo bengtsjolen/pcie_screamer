@@ -69,9 +69,9 @@ the payload pipe does not turn around between chunks. If a second burst
 has already arrived, its replies go out in the same transfer. HELLO is
 sent at start, again as soon as a relay client disconnects, and again
 after 20 s of silence, so a reboot of the bitstream is picked up without
-restarting this process. Disconnecting the relay also closes and reclaims
-the FT601. Draining the pipe on the same handle leaves the next boot's
-register read unanswered. It is not resent on every idle poll: the FPGA
+restarting this process. Disconnecting the relay restarts this process. Closing the handle in
+place leaves the next boot's register read unanswered; Ctrl-C and
+starting again does not. It is not resent on every idle poll: the FPGA
 only drains the OUT fifo from its main loop, and the firmware prints a
 line on the UART for every HELLO it sees.
 A failed USB write is retried; it does not kill the process, or the probe
@@ -2513,6 +2513,30 @@ def _stopped(stop):
     return stop is not None and stop.is_set()
 
 
+def _restart_process(dev):
+    """Leave and run this server again.
+
+    A server restart is the step that makes the next NVMe probe complete.
+    Releasing the FT601 and claiming it again in this process does not:
+    the kernel finishes tearing the USB fd down when the process goes
+    away, and the chip is idle while the new process is starting. The new
+    process waits out that gap, then opens the chip and sends HELLO.
+    """
+    print("relay closed, restarting process", flush=True)
+    end = getattr(dev, "end_read", None)
+    if end is not None:
+        try:
+            end()
+        except Exception as exc:
+            print(f"ft601 end before restart failed: {exc}", flush=True)
+    try:
+        dev.close()
+    except Exception as exc:
+        print(f"ft601 close before restart failed: {exc}", flush=True)
+    os.environ["NVME_RESTART_GAP"] = "2"
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
 def _resume_disk(dev, hello):
     """Reopen the FT601, then send HELLO before the disk pipe is read.
 
@@ -2579,6 +2603,8 @@ def serve(dev, image, tunnel=None, stop=None):
             tunnel.poll()
             if tunnel.resume_disk:
                 tunnel.resume_disk = False
+                if threading.current_thread() is threading.main_thread():
+                    _restart_process(dev)
                 del words[:]
                 del odd[:]
                 if _resume_disk(dev, hello):
@@ -2650,6 +2676,8 @@ def serve(dev, image, tunnel=None, stop=None):
                 tunnel.poll()
                 if tunnel.resume_disk:
                     tunnel.resume_disk = False
+                    if threading.current_thread() is threading.main_thread():
+                        _restart_process(dev)
                     del words[:]
                     del odd[:]
                     if _resume_disk(dev, hello):
@@ -2911,6 +2939,9 @@ def main():
         finally:
             dev.close()
         return
+    gap = os.environ.pop("NVME_RESTART_GAP", None)
+    if gap:
+        time.sleep(float(gap))
     if not args.image:
         parser.error("the following arguments are required: image")
     image = load_image(args.image) if args.load else open_image(args.image)
