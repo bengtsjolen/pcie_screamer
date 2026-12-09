@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 from array import array
 
 from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
+                               only_filler,
                                OP_HELLO, OP_READ, OP_REG, OP_REPLY, ST_OK, _on_wire,
                                ft601_config_reply, ft601_memory_reply, load_image,
                                logical_to_wire, memory_request, _bswap32,
@@ -649,6 +650,14 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(short[0].startswith("relay result"))
         self.assertIn("words=16/1600", short[0])
         self.assertEqual(len(short), 3)
+
+    def test_filler_is_filler_in_either_byte_order(self):
+        pad = (0x66665555).to_bytes(4, "little") * 4
+        swapped = array("I", [0x66665555, 0x55556666])
+        swapped.byteswap()
+        self.assertTrue(only_filler(pad))
+        self.assertTrue(only_filler(swapped.tobytes()))
+        self.assertFalse(only_filler(pad + b"\x01\x00\x00\x00"))
 
     def test_a_quiet_relay_client_is_dropped(self):
         hub = TunnelHub(relay="127.0.0.1:0")

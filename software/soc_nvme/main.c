@@ -210,6 +210,34 @@ static void uart_puts(const char *s)
 		uart_putc(*s++);
 }
 
+/* IPROG reloads the SPI bitstream. The CPU does not come back; the new
+ * configuration starts from reset. CMD is register 4, IPROG is command 0xf.
+ * `write` has to stay set until `done`, or the ICAP sequence is reset. */
+#ifdef CSR_ICAP_BASE
+static void fpga_reload(void)
+{
+	uart_puts("\r\nfpga reload\r\n");
+	icap_addr_write(4);
+	icap_data_write(0xf);
+	icap_write_write(1);
+	while (!icap_done_read())
+		;
+}
+#endif
+
+static void uart_poll_reload(void)
+{
+#ifdef CSR_ICAP_BASE
+	char c;
+
+	if (uart_rxempty_read())
+		return;
+	c = (char)uart_rxtx_read();
+	if (c == 'r' || c == 'R')
+		fpga_reload();
+#endif
+}
+
 static void put_hex(uint32_t value, int digits)
 {
 	int shift = (digits - 1) * 4;
@@ -274,6 +302,7 @@ static int dma_wait(void)
 	wait_begin(&w, 2000000u, 500000u);
 	for (;;) {
 		s = host_dma_status_read();
+		uart_poll_reload();
 		if (s & DMA_DONE)
 			return 0;
 		if (s & DMA_ERROR) {
@@ -1628,6 +1657,9 @@ int main(void)
 	pcie_msi_enable_write(1);
 
 	uart_puts("\r\nNVMe Squirrel controller\r\n");
+#ifdef CSR_ICAP_BASE
+	uart_puts("uart: r reloads the bitstream\r\n");
+#endif
 	uart_puts("blocks=0x");
 	put_hex(namespace_blocks(), 8);
 	uart_puts(" (512B)\r\n");
@@ -1670,6 +1702,8 @@ int main(void)
 			if (io_sq_ready && io_cq_ready)
 				service_io_sq();
 		}
+
+		uart_poll_reload();
 
 		/* Low-rate heartbeat so the console shows liveness. */
 		if ((++hb & 0x3fffff) == 0) {

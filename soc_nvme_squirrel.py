@@ -30,6 +30,7 @@ from migen import *
 
 from litex.soc.cores.clock import S7PLL
 from litex.soc.integration.soc import SoCRegion
+from litex.soc.cores.icap import ICAP
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.integration.builder import Builder as LiteXBuilder
 from litepcie.phy.s7pciephy import S7PCIEPHY
@@ -141,6 +142,12 @@ class SoCNVMeSquirrel(SoCCore):
 
         # CRG --------------------------------------------------------------------------------
         self.submodules.crg = _CRG(platform, sys_clk_freq, with_usb=(backend == "ft601"))
+
+        # ICAP reload. `r` on the UART writes IPROG, which configures the
+        # FPGA again from the SPI bitstream. That clears a wedged crossbar
+        # or USB session in the fabric without the JTAG programmer.
+        self.submodules.icap = icap = ICAP()
+        icap.add_timing_constraints(platform, sys_clk_freq, self.crg.cd_sys.clk)
 
         # PCIe PHY (NVMe identity) -----------------------------------------------------------
         self.submodules.pcie_phy = pcie_phy = S7PCIEPHY(

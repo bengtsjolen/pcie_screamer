@@ -1019,6 +1019,23 @@ def relay_end(buf):
     return None
 
 
+def only_filler(raw):
+    """True when every word is idle filler, in either byte order.
+
+    A relay reply is not swapped on the link. A disk word is. Either
+    layout of ``0x66665555`` / ``0x55556666`` is filler and not a command.
+    """
+    n = len(raw) - (len(raw) % 4)
+    if n < 4:
+        return True
+    words = array.array("I")
+    words.frombytes(raw[:n])
+    if all(w in (_PAD_A, _PAD_B) for w in words):
+        return True
+    words.byteswap()
+    return all(w in (_PAD_A, _PAD_B) for w in words)
+
+
 def wire_to_words(raw, link_swapped=True):
     """Logical words of an IN transfer, with the idle filler removed.
 
@@ -1536,6 +1553,36 @@ class _LibusbFt601:
         """Drop READ requests left in the chip from a previous server."""
         while self.read_words(50):
             pass
+
+    def drain_in(self, timeout_ms=50, limit=64):
+        """Discard IN bytes until a transfer times out.
+
+        ``read_words`` drops a filler-only buffer and returns empty, so a
+        caller that stops there leaves the rest of the FIFO unread. Filler
+        is still bytes in the chip. A run of filler with no other data is
+        the idle stream, which is produced because this read is open, and
+        that is the end of the backlog.
+        """
+        pads = 0
+        taken = 0
+        self.end_read()
+        for _ in range(limit):
+            self.end_read()
+            if not self._arm_in():
+                break
+            rc, got = self._bulk(self.EP_IN, self._in, len(self._in), timeout_ms)
+            if rc == self.ERROR_TIMEOUT or got < 4:
+                break
+            taken += 1
+            raw = ctypes.string_at(self._in, got - (got % 4))
+            if only_filler(raw):
+                pads += 1
+                if pads >= 3:
+                    break
+            else:
+                pads = 0
+        self.end_read()
+        return taken
 
     def _harvest_ready(self, keep_session=False):
         """Copy IN buffers that already completed and keep the session fed."""
@@ -2429,25 +2476,22 @@ def _stopped(stop):
 
 
 def _resume_disk(dev, hello):
-    """Drop a relay IN session and send HELLO before the disk pipe is read.
+    """Drain the IN pipe, then send HELLO before the disk pipe is read.
 
-    The relay leaves IN armed, and bytes still in the chip belong to that
-    session. ``read_words`` closes IN on a timeout, so the HELLO write is
-    not refused. A few reads are enough to empty a reply tail; a pipe that
-    keeps producing is the disk, and the host retries a command dropped here.
+    The relay leaves IN armed. Bytes still in the chip, including filler,
+    belong to that session. The drain stops on a timeout, which is an
+    empty pipe, and closes IN so the HELLO write is not refused.
     """
-    end = getattr(dev, "end_read", None)
-    if end is not None:
-        end()
-    read = getattr(dev, "read_words", None)
-    if read is not None:
-        for _ in range(8):
-            if not read(50):
-                break
+    drain = getattr(dev, "drain_in", None)
+    taken = drain() if drain is not None else 0
+    if drain is None:
+        end = getattr(dev, "end_read", None)
+        if end is not None:
+            end()
     if dev.write(hello):
-        print("relay closed, HELLO sent", flush=True)
+        print(f"relay closed, drained {taken}, HELLO sent", flush=True)
         return True
-    print("relay closed, HELLO write failed", flush=True)
+    print(f"relay closed, drained {taken}, HELLO write failed", flush=True)
     return False
 
 
