@@ -67,10 +67,11 @@ One NVMe command is a burst of READ headers followed by END. The server
 reads that whole burst, then writes every DATA reply in one transfer so
 the payload pipe does not turn around between chunks. If a second burst
 has already arrived, its replies go out in the same transfer. HELLO is
-sent at start and again after 20 s of silence, so a reboot of the
-bitstream is picked up without restarting this process. It is not resent
-on every idle poll: the FPGA only drains the OUT fifo from its main loop,
-and the firmware prints a line on the UART for every HELLO it sees.
+sent at start, again as soon as a relay client disconnects, and again
+after 20 s of silence, so a reboot of the bitstream is picked up without
+restarting this process. It is not resent on every idle poll: the FPGA
+only drains the OUT fifo from its main loop, and the firmware prints a
+line on the UART for every HELLO it sees.
 A failed USB write is retried; it does not kill the process, or the probe
 sits out the admin timeout. If the FT601 drops off the bus (libusb -4),
 the handle is closed and the process waits for 0403:601f, then opens it
@@ -1869,6 +1870,9 @@ class TunnelHub:
         self.relay_wire = None
         self._relay_queued_at = None
         self.relay_active = None
+        # Set when a relay client is dropped. The disk loop drains the
+        # armed IN session and sends HELLO before it reads the disk again.
+        self.resume_disk = False
         self.client = None
         self.buf = b""
         self.pending = None
@@ -2357,6 +2361,7 @@ class TunnelHub:
         self.relay_wire = None
         self._relay_queued_at = None
         self.relay_active = None
+        self.resume_disk = True
 
     def _touch_relay(self):
         self.relay_active = time.monotonic()
@@ -2423,6 +2428,29 @@ def _stopped(stop):
     return stop is not None and stop.is_set()
 
 
+def _resume_disk(dev, hello):
+    """Drop a relay IN session and send HELLO before the disk pipe is read.
+
+    The relay leaves IN armed, and bytes still in the chip belong to that
+    session. ``read_words`` closes IN on a timeout, so the HELLO write is
+    not refused. A few reads are enough to empty a reply tail; a pipe that
+    keeps producing is the disk, and the host retries a command dropped here.
+    """
+    end = getattr(dev, "end_read", None)
+    if end is not None:
+        end()
+    read = getattr(dev, "read_words", None)
+    if read is not None:
+        for _ in range(8):
+            if not read(50):
+                break
+    if dev.write(hello):
+        print("relay closed, HELLO sent", flush=True)
+        return True
+    print("relay closed, HELLO write failed", flush=True)
+    return False
+
+
 def serve(dev, image, tunnel=None, stop=None):
     """Answer disk reads until the FT601 drops or `stop` is set.
 
@@ -2466,6 +2494,12 @@ def serve(dev, image, tunnel=None, stop=None):
         if tunnel is not None:
             tunnel.expire(time.monotonic())
             tunnel.poll()
+            if tunnel.resume_disk:
+                tunnel.resume_disk = False
+                del words[:]
+                del odd[:]
+                if _resume_disk(dev, hello):
+                    last_hello = time.monotonic()
             if tunnel.stream is not None:
                 tunnel.absorb(words)
                 if tunnel.stream is not None:
@@ -2531,6 +2565,12 @@ def serve(dev, image, tunnel=None, stop=None):
                 # The reply was just handed to the client, so the next
                 # round may already be sitting on the socket.
                 tunnel.poll()
+                if tunnel.resume_disk:
+                    tunnel.resume_disk = False
+                    del words[:]
+                    del odd[:]
+                    if _resume_disk(dev, hello):
+                        last_hello = time.monotonic()
                 if (tunnel.relay_wire is not None and tunnel.waiting is None
                         and tunnel.stream is None):
                     tunnel.serve_relay(dev, words)

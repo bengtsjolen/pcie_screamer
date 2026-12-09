@@ -661,6 +661,7 @@ class RelayTests(unittest.TestCase):
                 hub.relay_active = time.monotonic() - RELAY_IDLE - 0.1
                 hub.poll()
                 self.assertIsNone(hub.relay_client)
+                self.assertTrue(hub.resume_disk)
             finally:
                 sock.close()
         finally:
