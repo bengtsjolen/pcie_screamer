@@ -25,6 +25,7 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                register_frames, swap_words, take_burst,
                                tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
                                wire_to_words, DiskServer, RelayCollision, TunnelHub,
+                               _offer_hello,
                                RELAY_IDLE, probe_gateware, relay_end)
 
 
@@ -650,6 +651,31 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(short[0].startswith("relay result"))
         self.assertIn("words=16/1600", short[0])
         self.assertEqual(len(short), 3)
+
+    def test_hello_is_sent_again_until_the_cpu_answers(self):
+        class Dev:
+            def __init__(self):
+                self.writes = []
+                self.ended = 0
+
+            def end_read(self):
+                self.ended += 1
+
+            def write(self, data, n=None):
+                self.writes.append(bytes(data))
+                return True
+
+            def read_words(self, timeout, link_swapped=True):
+                # Two writes per try: HELLO, then the register check.
+                if len(self.writes) >= 4:
+                    return [MAGIC, OP_REPLY, 0xC0FFEE01, 1, 0xAB89]
+                return []
+
+        dev = Dev()
+        self.assertTrue(_offer_hello(
+            dev, b"hello", "relay closed", pause=0, reply_s=0.02))
+        self.assertGreaterEqual(len(dev.writes), 4)
+        self.assertGreaterEqual(dev.ended, 2)
 
     def test_filler_is_filler_in_either_byte_order(self):
         pad = (0x66665555).to_bytes(4, "little") * 4

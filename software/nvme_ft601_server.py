@@ -2511,25 +2511,69 @@ def _stopped(stop):
     return stop is not None and stop.is_set()
 
 
-def _resume_disk(dev, hello):
-    """Reopen the FT601, then send HELLO before the disk pipe is read.
+# One core-register read. The firmware answers opcode 9 and does not
+# answer HELLO, so this is the check that the CPU parsed a message.
+_HELLO_CHECK = (0x00000000, 0x00001377)
 
-    A filler drain on the same handle still leaves the next boot reading
-    CSTS as 0xffffffff. Closing the device and claiming it again is what
-    a server restart does, and that is what lets the probe complete.
+
+def _reply_seen(dev, cookie, wait_s):
+    """True when a REPLY with `cookie` arrives."""
+    words = []
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        left_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        new = dev.read_words(min(50, left_ms))
+        if not new:
+            time.sleep(0.005)
+            continue
+        words.extend(int(w) for w in new)
+        while True:
+            got = pop_reply(words)
+            if got is None:
+                break
+            if got[0] == cookie:
+                return True
+    return False
+
+
+def _offer_hello(dev, hello, label, tries=4, pause=0.002, reply_s=0.15):
+    """Send HELLO once the CPU has finished discarding whatever it held.
+
+    A word that is not the magic makes the firmware drop the FIFO, and a
+    HELLO already queued behind that word is dropped with it. A tunnel
+    message that is still short of its word count is not dropped: the
+    steer counts every following word, HELLO included, as payload. The
+    pause is long enough for the firmware's own receive timeout to give
+    up. HELLO then goes out alone, and a register read follows. A reply
+    means the CPU parsed that read, so the HELLO in front of it was parsed
+    too. No reply, both are sent again.
     """
-    reopen = getattr(dev, "reopen", None)
-    if reopen is not None:
-        reopen()
-    else:
-        end = getattr(dev, "end_read", None)
+    end = getattr(dev, "end_read", None)
+    for attempt in range(tries):
         if end is not None:
             end()
-    if dev.write(hello):
-        print("relay closed, usb reopened, HELLO sent", flush=True)
-        return True
-    print("relay closed, usb reopened, HELLO write failed", flush=True)
-    return False
+        time.sleep(pause)
+        if not dev.write(hello):
+            print(f"{label}, HELLO write failed", flush=True)
+            return False
+        time.sleep(pause)
+        if end is not None:
+            end()
+        cookie = 0xC0FFEE00 + attempt
+        if not dev.write(swap_words(pack_reg(cookie, [_HELLO_CHECK]))):
+            print(f"{label}, HELLO check write failed", flush=True)
+            return False
+        if _reply_seen(dev, cookie, reply_s):
+            print(f"{label}, HELLO accepted", flush=True)
+            return True
+        print(f"{label}, HELLO not answered, try {attempt + 1}", flush=True)
+    print(f"{label}, HELLO sent, cpu did not answer", flush=True)
+    return True
+
+
+def _resume_disk(dev, hello):
+    """Confirm HELLO before the disk pipe is read again."""
+    return _offer_hello(dev, hello, "relay closed")
 
 
 def serve(dev, image, tunnel=None, stop=None):
@@ -2540,7 +2584,7 @@ def serve(dev, image, tunnel=None, stop=None):
     """
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
-    while not dev.write(hello):
+    while not _offer_hello(dev, hello, "startup"):
         if _stopped(stop):
             return
         time.sleep(0.2)
