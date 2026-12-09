@@ -69,7 +69,9 @@ the payload pipe does not turn around between chunks. If a second burst
 has already arrived, its replies go out in the same transfer. HELLO is
 sent at start, again as soon as a relay client disconnects, and again
 after 20 s of silence, so a reboot of the bitstream is picked up without
-restarting this process. It is not resent on every idle poll: the FPGA
+restarting this process. Disconnecting the relay also closes and reclaims
+the FT601. Draining the pipe on the same handle leaves the next boot's
+register read unanswered. It is not resent on every idle poll: the FPGA
 only drains the OUT fifo from its main loop, and the firmware prints a
 line on the UART for every HELLO it sees.
 A failed USB write is retried; it does not kill the process, or the probe
@@ -1584,6 +1586,42 @@ class _LibusbFt601:
         self.end_read()
         return taken
 
+    def reopen(self):
+        """Close the FT601 and claim it again.
+
+        This is the USB step a server restart takes. The handle is dropped
+        before any session abort, and the first read after the new claim
+        arms IN the same way process start does.
+        """
+        self._cancel_primed()
+        self._in_open = False
+        self._in_left = 0
+        self._relay_tail = b""
+        handle, self.handle = self.handle, None
+        if handle:
+            for iface in (self.IFACE_DATA, self.IFACE_CMD):
+                self.lib.libusb_release_interface(handle, iface)
+            self.lib.libusb_close(handle)
+        opened = None
+        for _ in range(10):
+            opened = self.lib.libusb_open_device_with_vid_pid(
+                self.ctx, self.VID, self.PID)
+            if opened:
+                break
+            time.sleep(0.05)
+        if not opened:
+            raise Ft601Lost(self.ERROR_NO_DEVICE)
+        self.handle = opened
+        for iface in (self.IFACE_CMD, self.IFACE_DATA):
+            if self.lib.libusb_kernel_driver_active(self.handle, iface) == 1:
+                self.lib.libusb_detach_kernel_driver(self.handle, iface)
+            rc = self.lib.libusb_claim_interface(self.handle, iface)
+            if rc:
+                self.lib.libusb_close(self.handle)
+                self.handle = None
+                raise Ft601Lost(rc)
+        self._discard_stale()
+
     def _harvest_ready(self, keep_session=False):
         """Copy IN buffers that already completed and keep the session fed."""
         if not self._order:
@@ -1917,8 +1955,8 @@ class TunnelHub:
         self.relay_wire = None
         self._relay_queued_at = None
         self.relay_active = None
-        # Set when a relay client is dropped. The disk loop drains the
-        # armed IN session and sends HELLO before it reads the disk again.
+        # Set when a relay client is dropped. The disk loop reopens the
+        # FT601 and sends HELLO before it reads the disk again.
         self.resume_disk = False
         self.client = None
         self.buf = b""
@@ -2476,22 +2514,23 @@ def _stopped(stop):
 
 
 def _resume_disk(dev, hello):
-    """Drain the IN pipe, then send HELLO before the disk pipe is read.
+    """Reopen the FT601, then send HELLO before the disk pipe is read.
 
-    The relay leaves IN armed. Bytes still in the chip, including filler,
-    belong to that session. The drain stops on a timeout, which is an
-    empty pipe, and closes IN so the HELLO write is not refused.
+    A filler drain on the same handle still leaves the next boot reading
+    CSTS as 0xffffffff. Closing the device and claiming it again is what
+    a server restart does, and that is what lets the probe complete.
     """
-    drain = getattr(dev, "drain_in", None)
-    taken = drain() if drain is not None else 0
-    if drain is None:
+    reopen = getattr(dev, "reopen", None)
+    if reopen is not None:
+        reopen()
+    else:
         end = getattr(dev, "end_read", None)
         if end is not None:
             end()
     if dev.write(hello):
-        print(f"relay closed, drained {taken}, HELLO sent", flush=True)
+        print("relay closed, usb reopened, HELLO sent", flush=True)
         return True
-    print(f"relay closed, drained {taken}, HELLO write failed", flush=True)
+    print("relay closed, usb reopened, HELLO write failed", flush=True)
     return False
 
 
