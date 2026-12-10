@@ -2878,37 +2878,15 @@ def _stop_live_servers():
 atexit.register(_stop_live_servers)
 
 
-def _arm_stop_on_sigterm():
-    """Turn SIGTERM into the same close as stop().
-
-    kill %1 is SIGTERM. The default kills the process inside the USB call and
-    leaves the FPGA mid-message, so the next HELLO is eaten until a reflash.
-    A handler that is already installed, such as Qt's, is left alone: that
-    program calls stop() itself on the way out.
-    """
-    if getattr(_arm_stop_on_sigterm, "done", False):
-        return
-    if not hasattr(signal, "SIGTERM"):
-        return
-    if signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
-        return
-
-    def handler(signum, frame):
-        _stop_live_servers()
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    signal.signal(signal.SIGTERM, handler)
-    _arm_stop_on_sigterm.done = True
-
-
 class DiskServer:
     """Disk server on a background thread.
 
     start() serves until HELLO is accepted, then returns. The FT601 is
     opened on that thread, as in the standalone process. stop() tells that
     thread to leave, joins it, and releases the chip. Call it before the
-    window goes away. A normal process exit does the same. The thread is
+    window goes away. This class does not install signal handlers: the
+    application does that from its main thread, and calls stop() from the
+    handler. The standalone main() installs SIGTERM itself. The thread is
     not a daemon: if it is not joined, the process stays up with no window.
     """
 
@@ -2954,7 +2932,6 @@ class DiskServer:
             self._thread = threading.Thread(
                 target=self._run, name="nvme-ft601", daemon=False)
             _LIVE_SERVERS.add(self)
-            _arm_stop_on_sigterm()
             self._thread.start()
             thread = self._thread
             ready = self._ready

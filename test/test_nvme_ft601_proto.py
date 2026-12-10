@@ -1,9 +1,11 @@
 """Framing for the FT601 disk server, without the USB device."""
 
 import os
+import signal
 import socket
 import struct
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -543,6 +545,32 @@ class StopTests(unittest.TestCase):
         server.stop()
         self.assertFalse(server.running)
         self.assertFalse(server._stop.is_set())
+
+    def test_start_does_not_install_a_signal_handler(self):
+        dev = _QuietDevice()
+        image = _QuietImage()
+        previous = signal.getsignal(signal.SIGTERM)
+        caught = []
+
+        def run():
+            try:
+                server.start()
+            except Exception as exc:
+                caught.append(exc)
+
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
+                mock.patch("nvme_ft601_server.open_image", return_value=image), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True):
+            server = DiskServer("disk.img")
+            server.start()
+            self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+            server.stop()
+            worker = threading.Thread(target=run)
+            worker.start()
+            worker.join()
+            self.assertEqual(caught, [])
+            self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+            server.stop()
 
 
 class _ProbeDevice:
