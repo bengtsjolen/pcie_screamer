@@ -1669,9 +1669,10 @@ int main(void)
 		uint32_t en  = cc & CC_EN;
 
 #ifdef DISK_BACKEND_FT601
-		/* HELLO may arrive while the controller is disabled. Consume it
-		 * before the RDY decision, and never from inside a read, so the
-		 * response stream stays aligned with the one outstanding request. */
+		/* Keep reading the USB FIFO while the controller is disabled,
+		 * and while it is enabled, so a HELLO or a register check is
+		 * still consumed. The one skip is shutdown: a read must not
+		 * start once the host has asked the controller to stop. */
 		if (!enabled || !(cc & CC_SHN_MASK))
 			ft_poll();
 #endif

@@ -677,6 +677,20 @@ class RelayTests(unittest.TestCase):
         self.assertGreaterEqual(len(dev.writes), 4)
         self.assertGreaterEqual(dev.ended, 2)
 
+    def test_hello_is_not_accepted_without_a_reply(self):
+        class Dev:
+            def end_read(self):
+                pass
+
+            def write(self, data, n=None):
+                return True
+
+            def read_words(self, timeout, link_swapped=True):
+                return []
+
+        self.assertFalse(_offer_hello(
+            Dev(), b"hello", "startup", tries=1, pause=0, reply_s=0.01))
+
     def test_filler_is_filler_in_either_byte_order(self):
         pad = (0x66665555).to_bytes(4, "little") * 4
         swapped = array("I", [0x66665555, 0x55556666])

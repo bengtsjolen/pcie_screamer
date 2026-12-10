@@ -2567,8 +2567,8 @@ def _offer_hello(dev, hello, label, tries=4, pause=0.002, reply_s=0.15):
             print(f"{label}, HELLO accepted", flush=True)
             return True
         print(f"{label}, HELLO not answered, try {attempt + 1}", flush=True)
-    print(f"{label}, HELLO sent, cpu did not answer", flush=True)
-    return True
+    print(f"{label}, HELLO not confirmed", flush=True)
+    return False
 
 
 def _resume_disk(dev, hello):
