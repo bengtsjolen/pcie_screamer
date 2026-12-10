@@ -103,6 +103,7 @@ Another program can claim and release the same chip::
     server.stop()
 """
 
+import atexit
 import argparse
 import array
 import collections
@@ -1168,6 +1169,10 @@ class _Ft601:
 
     def write(self, data, n=None):
         # Headers in `data` are wire order. Sector bytes are the file's own.
+        # One transfer for the whole reply. stop() waits for it to finish
+        # rather than cutting it into pieces.
+        if _stopped(getattr(self, "stop_flag", None)):
+            return False
         if n is None:
             n = len(data)
         buf = ctypes.create_string_buffer(bytes(data[:n]), n)
@@ -1179,6 +1184,8 @@ class _Ft601:
 
     def read_words(self, timeout, link_swapped=True):
         """One IN transfer as logical words. Empty if the pipe is quiet."""
+        if _stopped(getattr(self, "stop_flag", None)):
+            timeout = min(timeout, 50)
         buf = ctypes.create_string_buffer(16384)
         got = self._xfer("FT_ReadPipe", PIPE_IN, buf)
         return wire_to_words(got[:len(got) - (len(got) % 4)], link_swapped)
@@ -1363,6 +1370,8 @@ class _LibusbFt601:
         it on the first short packet.
         """
         self.end_read()
+        if _stopped(getattr(self, "stop_flag", None)):
+            timeout = min(timeout, 50)
         if not self._arm_in():
             return []
         rc, got = self._bulk(self.EP_IN, self._in, len(self._in), timeout)
@@ -1825,6 +1834,8 @@ class _LibusbFt601:
         else:
             buf = ctypes.create_string_buffer(data, len(data))
         for attempt in range(4):
+            if _stopped(getattr(self, "stop_flag", None)):
+                return False
             rc, sent = self._bulk(self.EP_OUT, buf, n, 5000)
             if not rc and sent == n:
                 return True
@@ -2516,11 +2527,13 @@ def _stopped(stop):
 _HELLO_CHECK = (0x00000000, 0x00001377)
 
 
-def _reply_seen(dev, cookie, wait_s):
+def _reply_seen(dev, cookie, wait_s, stop=None):
     """True when a REPLY with `cookie` arrives."""
     words = []
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
+        if _stopped(stop):
+            return False
         left_ms = max(1, int((deadline - time.monotonic()) * 1000))
         new = dev.read_words(min(50, left_ms))
         if not new:
@@ -2536,7 +2549,8 @@ def _reply_seen(dev, cookie, wait_s):
     return False
 
 
-def _offer_hello(dev, hello, label, tries=4, pause=0.002, reply_s=0.15):
+def _offer_hello(dev, hello, label, tries=4, pause=0.002, reply_s=0.15,
+                  stop=None):
     """Send HELLO once the CPU has finished discarding whatever it held.
 
     A word that is not the magic makes the firmware drop the FIFO, and a
@@ -2550,9 +2564,13 @@ def _offer_hello(dev, hello, label, tries=4, pause=0.002, reply_s=0.15):
     """
     end = getattr(dev, "end_read", None)
     for attempt in range(tries):
+        if _stopped(stop):
+            return False
         if end is not None:
             end()
         time.sleep(pause)
+        if _stopped(stop):
+            return False
         if not dev.write(hello):
             print(f"{label}, HELLO write failed", flush=True)
             return False
@@ -2563,7 +2581,7 @@ def _offer_hello(dev, hello, label, tries=4, pause=0.002, reply_s=0.15):
         if not dev.write(swap_words(pack_reg(cookie, [_HELLO_CHECK]))):
             print(f"{label}, HELLO check write failed", flush=True)
             return False
-        if _reply_seen(dev, cookie, reply_s):
+        if _reply_seen(dev, cookie, reply_s, stop):
             print(f"{label}, HELLO accepted", flush=True)
             return True
         print(f"{label}, HELLO not answered, try {attempt + 1}", flush=True)
@@ -2585,7 +2603,7 @@ def serve(dev, image, tunnel=None, stop=None, ready=None):
     """
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
-    while not _offer_hello(dev, hello, "startup"):
+    while not _offer_hello(dev, hello, "startup", stop=stop):
         if _stopped(stop):
             return
         time.sleep(0.2)
@@ -2626,6 +2644,8 @@ def serve(dev, image, tunnel=None, stop=None, ready=None):
                 tunnel.resume_disk = False
                 del words[:]
                 del odd[:]
+                if _stopped(stop):
+                    return
                 if _resume_disk(dev, hello):
                     last_hello = time.monotonic()
             if tunnel.stream is not None:
@@ -2697,6 +2717,8 @@ def serve(dev, image, tunnel=None, stop=None, ready=None):
                     tunnel.resume_disk = False
                     del words[:]
                     del odd[:]
+                    if _stopped(stop):
+                        return
                     if _resume_disk(dev, hello):
                         last_hello = time.monotonic()
                 if (tunnel.relay_wire is not None and tunnel.waiting is None
@@ -2722,7 +2744,9 @@ def serve(dev, image, tunnel=None, stop=None, ready=None):
                 if drop is not None:
                     drop()
                 dev.end_read()
-            new = dev.read_words(dev.TIMEOUT_MS)
+            # Short enough that stop() is not stuck behind an idle read
+            # while a disk reply is what actually blocks the thread.
+            new = dev.read_words(min(dev.TIMEOUT_MS, 200))
             now = time.monotonic()
             if asked[0]:
                 asked[0] = False
@@ -2752,6 +2776,8 @@ def serve(dev, image, tunnel=None, stop=None, ready=None):
             continue
         t0 = time.perf_counter()
         if not dev.write(out, n):
+            if _stopped(stop):
+                return
             print(f"data write failed, {k} bursts", flush=True)
             last_write = None
             continue
@@ -2837,13 +2863,53 @@ def open_ft601(libname, wait=False):
             time.sleep(0.5)
 
 
+_LIVE_SERVERS = set()
+
+
+def _stop_live_servers():
+    """Close every server still running when this process is leaving."""
+    for server in list(_LIVE_SERVERS):
+        try:
+            server.stop()
+        except Exception as exc:
+            print(f"disk server stop failed: {exc}", flush=True)
+
+
+atexit.register(_stop_live_servers)
+
+
+def _arm_stop_on_sigterm():
+    """Turn SIGTERM into the same close as stop().
+
+    kill %1 is SIGTERM. The default kills the process inside the USB call and
+    leaves the FPGA mid-message, so the next HELLO is eaten until a reflash.
+    A handler that is already installed, such as Qt's, is left alone: that
+    program calls stop() itself on the way out.
+    """
+    if getattr(_arm_stop_on_sigterm, "done", False):
+        return
+    if not hasattr(signal, "SIGTERM"):
+        return
+    if signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+        return
+
+    def handler(signum, frame):
+        _stop_live_servers()
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, handler)
+    _arm_stop_on_sigterm.done = True
+
+
 class DiskServer:
     """Disk server on a background thread.
 
     start() serves until HELLO is accepted, then returns. The FT601 is
-    opened on that thread, as in the standalone process. stop() waits for
-    the transfer already in progress and then releases the chip, so another
-    program can open it.
+    opened on that thread, as in the standalone process. stop() tells that
+    thread to leave, joins it, and releases the chip. Call it before the
+    window goes away. A normal process exit does the same. The thread is
+    not a daemon: if it is not joined, the process stays up with no window.
     """
 
     def __init__(self, image, *, load=False, lib="libftd3xx.so",
@@ -2887,6 +2953,8 @@ class DiskServer:
                     self._relay)
             self._thread = threading.Thread(
                 target=self._run, name="nvme-ft601", daemon=False)
+            _LIVE_SERVERS.add(self)
+            _arm_stop_on_sigterm()
             self._thread.start()
             thread = self._thread
             ready = self._ready
@@ -2898,25 +2966,38 @@ class DiskServer:
                     f"disk server did not accept HELLO: {self.error}")
 
     def stop(self, timeout=30):
-        """Ask the thread to leave and wait until the FT601 is closed.
+        """Tell the server thread to leave, join it, and release the FT601.
 
-        Raises TimeoutError if the thread is still in a transfer when
-        `timeout` seconds have passed. The chip stays claimed in that case.
+        The thread finishes the USB call it is in, including a disk reply
+        of up to about a megabyte, then aborts the IN session and closes
+        the chip before this returns. Raises TimeoutError if that has not
+        happened when `timeout` seconds have passed. The chip stays claimed
+        in that case.
+
+        If the server is not running, this returns without waiting. That
+        covers a call before start() and a second call after a finished stop.
         """
         with self._lock:
-            self._stop.set()
             thread = self._thread
-        if thread is not None:
+            if thread is None or not thread.is_alive():
+                self._thread = None
+                _LIVE_SERVERS.discard(self)
+                self._release()
+                return
+            self._stop.set()
+        if thread is not threading.current_thread():
             thread.join(timeout)
             if thread.is_alive():
                 raise TimeoutError("disk server did not stop")
         with self._lock:
             self._thread = None
+            _LIVE_SERVERS.discard(self)
             self._release()
 
     def _run(self):
         try:
             self._dev = open_ft601(self._lib, wait=False)
+            self._dev.stop_flag = self._stop
             serve(self._dev, self._image, self._tunnel, stop=self._stop,
                   ready=self._ready)
         except Ft601Lost as exc:
@@ -2926,6 +3007,12 @@ class DiskServer:
         finally:
             dev, self._dev = self._dev, None
             if dev is not None:
+                end = getattr(dev, "end_read", None)
+                if end is not None:
+                    try:
+                        end()
+                    except Exception as exc:
+                        print(f"ft601 end on stop failed: {exc}", flush=True)
                 dev.close()
 
     def _release(self):
@@ -2972,6 +3059,11 @@ def main():
         tunnel = TunnelHub(args.tunnel, args.udp6, args.udp8, args.udpraw, args.relay)
     dev = None
     reconnect = False
+
+    def _interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _interrupt)
     try:
         while True:
             try:

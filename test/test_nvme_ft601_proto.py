@@ -517,6 +517,7 @@ class StopTests(unittest.TestCase):
             server.start()
             self.assertTrue(server.running)
             server.stop()
+            server.stop()
         self.assertFalse(server.running)
         self.assertTrue(dev.closed)
         self.assertTrue(image.closed)
@@ -537,7 +538,11 @@ class StopTests(unittest.TestCase):
                 server.stop()
 
     def test_stop_before_start_is_idle(self):
-        DiskServer("disk.img").stop()
+        server = DiskServer("disk.img")
+        server.stop()
+        server.stop()
+        self.assertFalse(server.running)
+        self.assertFalse(server._stop.is_set())
 
 
 class _ProbeDevice:
@@ -692,6 +697,21 @@ class RelayTests(unittest.TestCase):
 
         self.assertFalse(_offer_hello(
             Dev(), b"hello", "startup", tries=1, pause=0, reply_s=0.01))
+
+    def test_hello_stops_without_writing(self):
+        class Stop:
+            def is_set(self):
+                return True
+
+        class Dev:
+            def end_read(self):
+                pass
+
+            def write(self, data, n=None):
+                raise AssertionError("wrote after stop")
+
+        self.assertFalse(_offer_hello(
+            Dev(), b"hello", "startup", stop=Stop(), pause=0))
 
     def test_filler_is_filler_in_either_byte_order(self):
         pad = (0x66665555).to_bytes(4, "little") * 4
