@@ -511,7 +511,8 @@ class StopTests(unittest.TestCase):
         dev = _QuietDevice()
         image = _QuietImage()
         with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
-                mock.patch("nvme_ft601_server.open_image", return_value=image):
+                mock.patch("nvme_ft601_server.open_image", return_value=image), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True):
             server = DiskServer("disk.img")
             server.start()
             self.assertTrue(server.running)
@@ -525,7 +526,8 @@ class StopTests(unittest.TestCase):
         dev = _QuietDevice()
         image = _QuietImage()
         with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
-                mock.patch("nvme_ft601_server.open_image", return_value=image):
+                mock.patch("nvme_ft601_server.open_image", return_value=image), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True):
             server = DiskServer("disk.img")
             server.start()
             try:

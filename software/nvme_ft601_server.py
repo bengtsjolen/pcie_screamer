@@ -2576,11 +2576,12 @@ def _resume_disk(dev, hello):
     return _offer_hello(dev, hello, "relay closed")
 
 
-def serve(dev, image, tunnel=None, stop=None):
+def serve(dev, image, tunnel=None, stop=None, ready=None):
     """Answer disk reads until the FT601 drops or `stop` is set.
 
     `stop` is a threading.Event. The loop notices it between USB reads, so
     a caller waiting in stop() returns after the transfer already in flight.
+    `ready` is set once HELLO has been accepted, before disk traffic.
     """
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
@@ -2588,6 +2589,8 @@ def serve(dev, image, tunnel=None, stop=None):
         if _stopped(stop):
             return
         time.sleep(0.2)
+    if ready is not None:
+        ready.set()
     where = "mapped" if isinstance(image, DiskImage) else "resident"
     note = ""
     if isinstance(image, DiskImage) and image.file_size != len(image):
@@ -2837,9 +2840,10 @@ def open_ft601(libname, wait=False):
 class DiskServer:
     """Disk server on a background thread.
 
-    start() claims the FT601 and serves until stop(). stop() waits for the
-    thread to finish the USB transfer already in progress and then releases
-    the chip, so another program can open it.
+    start() serves until HELLO is accepted, then returns. The FT601 is
+    opened on that thread, as in the standalone process. stop() waits for
+    the transfer already in progress and then releases the chip, so another
+    program can open it.
     """
 
     def __init__(self, image, *, load=False, lib="libftd3xx.so",
@@ -2853,6 +2857,7 @@ class DiskServer:
         self._udpraw = udpraw
         self._relay = relay
         self._stop = threading.Event()
+        self._ready = threading.Event()
         self._lock = threading.Lock()
         self._thread = None
         self._dev = None
@@ -2865,12 +2870,13 @@ class DiskServer:
         thread = self._thread
         return thread is not None and thread.is_alive()
 
-    def start(self):
-        """Open the image and the FT601, then serve on a thread."""
+    def start(self, timeout=30):
+        """Serve on one thread, and return once HELLO has been accepted."""
         with self._lock:
             if self.running:
                 raise RuntimeError("disk server is already running")
             self._stop.clear()
+            self._ready.clear()
             self.error = None
             self._image = load_image(self._image_path) if self._load else open_image(self._image_path)
             self._tunnel = None
@@ -2879,14 +2885,17 @@ class DiskServer:
                 self._tunnel = TunnelHub(
                     self._tunnel_addr, self._udp6, self._udp8, self._udpraw,
                     self._relay)
-            try:
-                self._dev = open_ft601(self._lib, wait=False)
-            except BaseException:
-                self._release()
-                raise
             self._thread = threading.Thread(
                 target=self._run, name="nvme-ft601", daemon=False)
             self._thread.start()
+            thread = self._thread
+            ready = self._ready
+        deadline = time.monotonic() + timeout
+        while not ready.wait(0.05):
+            if not thread.is_alive() or time.monotonic() >= deadline:
+                self.stop()
+                raise RuntimeError(
+                    f"disk server did not accept HELLO: {self.error}")
 
     def stop(self, timeout=30):
         """Ask the thread to leave and wait until the FT601 is closed.
@@ -2907,7 +2916,9 @@ class DiskServer:
 
     def _run(self):
         try:
-            serve(self._dev, self._image, self._tunnel, stop=self._stop)
+            self._dev = open_ft601(self._lib, wait=False)
+            serve(self._dev, self._image, self._tunnel, stop=self._stop,
+                  ready=self._ready)
         except Ft601Lost as exc:
             self.error = exc
         except Exception as exc:
