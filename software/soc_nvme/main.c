@@ -28,6 +28,14 @@
 #define pcie_phy_bus_master_enable_read pcie_phy_phy_bus_master_enable_read
 #endif
 
+/* Build-time feature toggles. Independent of each other; both off by default
+ * (the image sits at the 8 KiB block-RAM edge). Uncomment one line to turn it
+ * on. The ICAP reload itself (fpga_reload) stays in regardless of
+ * NVME_CONSOLE -- only its print is gated -- so a reload opcode can reach it
+ * with the console off. */
+/* #define NVME_CONSOLE   1 */  /* UART console/debug prints (off: space-critical) */
+/* #define NVME_PROFILING 1 */  /* profiling -> idbuf for nvme_fpga_stat.py (off) */
+
 /* ------------------------------------------------------------------------- */
 /* NVMe controller register block (BAR0 target SRAM).                        */
 /* ------------------------------------------------------------------------- */
@@ -192,6 +200,7 @@ static void delay(uint32_t spins, uint32_t us)
 void isr(void) {}
 void litex_startup_init(void) {}
 
+#ifdef NVME_CONSOLE
 static void uart_putc(char c)
 {
 	struct wait w;
@@ -209,6 +218,7 @@ static void uart_puts(const char *s)
 	while (*s)
 		uart_putc(*s++);
 }
+#endif
 
 /* IPROG reloads the SPI bitstream. The CPU does not come back; the new
  * configuration starts from reset. CMD is register 4, IPROG is command 0xf.
@@ -216,7 +226,9 @@ static void uart_puts(const char *s)
 #ifdef CSR_ICAP_BASE
 static void fpga_reload(void)
 {
+#ifdef NVME_CONSOLE
 	uart_puts("\r\nreload\r\n");
+#endif
 	icap_addr_write(4);
 	icap_data_write(0xf);
 	icap_write_write(1);
@@ -225,6 +237,7 @@ static void fpga_reload(void)
 }
 #endif
 
+#ifdef NVME_CONSOLE
 static void uart_poll_reload(void)
 {
 #ifdef CSR_ICAP_BASE
@@ -237,7 +250,9 @@ static void uart_poll_reload(void)
 		fpga_reload();
 #endif
 }
+#endif
 
+#ifdef NVME_CONSOLE
 static void put_hex(uint32_t value, int digits)
 {
 	int shift = (digits - 1) * 4;
@@ -247,6 +262,7 @@ static void put_hex(uint32_t value, int digits)
 		shift -= 4;
 	}
 }
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Host-memory DMA (PCIeHostDMA engine).                                     */
@@ -302,7 +318,9 @@ static int dma_wait(void)
 	wait_begin(&w, 2000000u, 500000u);
 	for (;;) {
 		s = host_dma_status_read();
+#ifdef NVME_CONSOLE
 		uart_poll_reload();
+#endif
 		if (s & DMA_DONE)
 			return 0;
 		if (s & DMA_ERROR) {
@@ -643,9 +661,11 @@ static void ft_poll(void)
 	}
 	if (op == FT_OP_HELLO && bsize == BLOCK_SIZE && blocks != 0) {
 		disk_blocks = blocks;
+#ifdef NVME_CONSOLE
 		uart_puts("ft601: blk=0x");
 		put_hex(blocks, 8);
 		uart_puts("\r\n");
+#endif
 	} else if (op == FT_OP_TUNNEL || op == FT_OP_REPLY) {
 		/* b is the payload length (REPLY stores status above it). The
 		 * gateware normally consumes these. Drop a leaked copy so the
@@ -1094,7 +1114,9 @@ static uint32_t write_buf_prp(uint64_t prp1, uint64_t prp2, unsigned ndw)
 #define IRQ_DELAY_FID  0xC0   /* sys clock cycles from a completion to its MSI */
 #define CHUNK_FID      0xC1   /* bytes per USB read: 2048 or 4096 */
 #define BATCH_FID      0xC2   /* commands staged per round: 1..FT_BATCH_MAX */
+#ifdef NVME_PROFILING
 #define PROF_MAGIC     0x464f5250u   /* "PROF" */
+#endif
 
 /* Where a round of the read path spends its time, in sys clock cycles. */
 enum {
@@ -1107,6 +1129,7 @@ enum {
 	PROF_PHASES
 };
 
+#ifdef NVME_PROFILING
 static uint32_t prof_cycles[PROF_PHASES];
 static uint32_t prof_rounds, prof_cmds;
 static uint32_t prof_mark, prof_round_start, prof_round_words;
@@ -1116,6 +1139,7 @@ static void prof_start(void)
 	prof_mark = prof_round_start = cycles_now();
 	prof_round_words = disk_dma_words_read();
 }
+#endif
 
 /* Rounds that ended in a transfer error, and what the first one looked
  * like. A failed round is retried by the driver, so without this record a
@@ -1126,6 +1150,10 @@ enum {
 	FAULT_PUSH_REST,        /* queueing a later command */
 	FAULT_PAYLOAD,          /* waiting for the payload */
 };
+/* The fault record itself (rounds, the first round as the firmware saw it)
+ * is read only by build_prof_log, below, so it goes with profiling. The
+ * FAULT_ step codes above do not: they drive the retry/cancel path. */
+#ifdef NVME_PROFILING
 #define FAULT_WORDS 7
 static uint32_t fault_rounds;
 static uint32_t fault_first[FAULT_WORDS];
@@ -1205,6 +1233,7 @@ static void build_prof_log(void)
 	idbuf[25 + FAULT_WORDS] = disk_dma_fault4_read();
 	idbuf[26 + FAULT_WORDS] = disk_dma_faults_read();
 }
+#endif
 
 /* Vendor features. Only called between commands, with the writer idle. */
 static uint32_t vendor_set_feature(uint8_t fid, uint32_t value)
@@ -1314,8 +1343,10 @@ static void process_admin(void)
 
 		buf_clear();
 #ifdef DISK_BACKEND_FT601
+#ifdef NVME_PROFILING
 		if ((cdw10 & 0xff) == PROF_LOG_ID)
 			build_prof_log();
+#endif
 #endif
 		status = write_buf_prp(prp1, prp2, ndw);
 		break;
@@ -1501,7 +1532,9 @@ static void service_io_sq(void)
 		} cmd[FT_BATCH_MAX];
 		int n = 0;
 		int xfer_err = 0;   /* 0, or the FAULT_ step that failed */
+#ifdef NVME_PROFILING
 		int xfer_cmd = 0;
+#endif
 		int i;
 
 		/* Reads can keep this queue non-empty for as long as the host
@@ -1512,7 +1545,9 @@ static void service_io_sq(void)
 			return;
 
 		ft_qn = 0;
+#ifdef NVME_PROFILING
 		prof_start();
+#endif
 		while (n < ft_batch) {
 			int took = io_take_sqe();
 			int q0;
@@ -1525,10 +1560,14 @@ static void service_io_sq(void)
 			}
 			if (took == 0)
 				break;
+#ifdef NVME_PROFILING
 			prof_add(PROF_SQE);
+#endif
 			q0 = ft_qn;
 			status = process_io();
+#ifdef NVME_PROFILING
 			prof_add(PROF_DECODE);
+#endif
 			if (status != SC_SUCCESS || ft_qn == q0) {
 				ft_qn = q0;
 				if (post_cqe_deferred(&iocq, REG_CQ1HDBL, 1, iosq.pos,
@@ -1548,24 +1587,36 @@ static void service_io_sq(void)
 
 		if (commit_chunks(cmd[0].q0, cmd[0].qn))
 			xfer_err = FAULT_PUSH_FIRST;
+#ifdef NVME_PROFILING
 		prof_add(PROF_COMMIT);
+#endif
 		for (i = 1; i < n && !xfer_err; i++) {
+#ifdef NVME_PROFILING
 			xfer_cmd = i;
+#endif
 			if (disk_dma_wait_accept())
 				xfer_err = FAULT_ACCEPT;
 			else if (commit_chunks(cmd[i].q0, cmd[i].qn))
 				xfer_err = FAULT_PUSH_REST;
 		}
+#ifdef NVME_PROFILING
 		prof_add(PROF_COMMIT2);
+#endif
 		if (!xfer_err && disk_dma_wait()) {
+#ifdef NVME_PROFILING
 			xfer_cmd = n - 1;
+#endif
 			xfer_err = FAULT_PAYLOAD;
 		}
+#ifdef NVME_PROFILING
 		prof_add(PROF_PAYLOAD);
+#endif
 		/* Whatever failed, the writer must be idle before the completions
 		 * go out through the other engine. */
 		if (xfer_err) {
+#ifdef NVME_PROFILING
 			fault_note(xfer_err, xfer_cmd, n);
+#endif
 			disk_dma_cancel_write(1);
 			disk_dma_settle();
 		}
@@ -1577,8 +1628,10 @@ static void service_io_sq(void)
 					      cmd[i].cid, 0, cmd[i].status))
 				return;
 		}
+#ifdef NVME_PROFILING
 		prof_add(PROF_CQE);
 		prof_round(n);
+#endif
 	}
 #else
 	for (;;) {
@@ -1614,11 +1667,13 @@ static void controller_enable(void)
 
 	NVME_REG(REG_CSTS) = CSTS_RDY;
 	enabled = 1;
+#ifdef NVME_CONSOLE
 	uart_puts("nvme: on, aq=");
 	put_hex(asq.size, 4);
 	uart_puts(" acq=");
 	put_hex(acq.size, 4);
 	uart_puts("\r\n");
+#endif
 }
 
 static void controller_disable(void)
@@ -1635,7 +1690,9 @@ static void controller_disable(void)
 	NVME_REG(REG_CSTS) = 0;
 	enabled = 0;
 	io_sq_ready = io_cq_ready = 0;
+#ifdef NVME_CONSOLE
 	uart_puts("nvme: off\r\n");
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1644,7 +1701,9 @@ static void controller_disable(void)
 
 int main(void)
 {
+#ifdef NVME_CONSOLE
 	uint32_t hb = 0;
+#endif
 
 	/* First: the waits below may be timed, and the profile uses it. */
 	clock_init();
@@ -1656,6 +1715,7 @@ int main(void)
 	 * having enabled MSI in config space. */
 	pcie_msi_enable_write(1);
 
+#ifdef NVME_CONSOLE
 	uart_puts("\r\nNVMe\r\n");
 #ifdef CSR_ICAP_BASE
 	uart_puts("uart: r reloads\r\n");
@@ -1663,6 +1723,7 @@ int main(void)
 	uart_puts("blk=0x");
 	put_hex(namespace_blocks(), 8);
 	uart_puts("\r\n");
+#endif
 
 	for (;;) {
 		uint32_t cc  = NVME_REG(REG_CC);
@@ -1704,6 +1765,7 @@ int main(void)
 				service_io_sq();
 		}
 
+#ifdef NVME_CONSOLE
 		uart_poll_reload();
 
 		/* Low-rate heartbeat so the console shows liveness. */
@@ -1713,6 +1775,7 @@ int main(void)
 			uart_puts(" lk=0x"); put_hex(pcie_phy_link_status_read(), 8);
 			uart_puts("\r\n");
 		}
+#endif
 	}
 	return 0;
 }
