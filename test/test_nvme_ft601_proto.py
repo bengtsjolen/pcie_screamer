@@ -590,6 +590,10 @@ class StopTests(unittest.TestCase):
             server.stop()
 
 
+def _wire_reload():
+    return swap_words(pack_reload())
+
+
 class ReloadTests(unittest.TestCase):
     def test_pack_reload_is_a_four_word_header_with_opcode_ten(self):
         magic, op, a, b = HEADER.unpack(pack_reload())
@@ -610,6 +614,41 @@ class ReloadTests(unittest.TestCase):
                         side_effect=Ft601Missing("0403:601f not on bus")):
             with self.assertRaises(Ft601Missing):
                 send_reload("lib.dummy")
+
+    def test_serve_sends_reload_when_flag_set(self):
+        dev = _ReloadDevice()
+        image = _QuietImage()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
+                mock.patch("nvme_ft601_server.open_image", return_value=image), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True):
+            server = DiskServer("disk.img")
+            server.start()
+            server.reload()                 # serve thread is running -> Event path
+            deadline = time.time() + 2.0
+            while not any(_wire_reload() in w for w in dev.written) and time.time() < deadline:
+                time.sleep(0.01)
+            server.stop()
+        self.assertTrue(any(_wire_reload() in w for w in dev.written),
+                        "serve loop never sent the reload frame")
+
+    def test_reload_while_not_running_sends_inline(self):
+        dev = _ReloadDevice()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev):
+            server = DiskServer("disk.img")   # never started
+            server.reload()
+        self.assertEqual(dev.written, [swap_words(pack_reload())])
+        self.assertTrue(dev.closed)
+
+    def test_start_clears_stale_reload_request(self):
+        dev = _QuietDevice(); image = _QuietImage()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
+                mock.patch("nvme_ft601_server.open_image", return_value=image), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True):
+            server = DiskServer("disk.img")
+            server._reload.set()               # simulate a stale request
+            server.start()
+            self.assertFalse(server._reload.is_set())
+            server.stop()
 
 
 class _ProbeDevice:

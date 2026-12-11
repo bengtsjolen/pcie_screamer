@@ -2607,12 +2607,15 @@ def _resume_disk(dev, hello):
     return _offer_hello(dev, hello, "relay closed")
 
 
-def serve(dev, image, tunnel=None, stop=None, ready=None):
+def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
     """Answer disk reads until the FT601 drops or `stop` is set.
 
     `stop` is a threading.Event. The loop notices it between USB reads, so
     a caller waiting in stop() returns after the transfer already in flight.
     `ready` is set once HELLO has been accepted, before disk traffic.
+    `reload` is a threading.Event: when set, the loop sends one OP_RELOAD
+    frame and clears it. No REPLY is ever read for it: the IPROG reset
+    surfaces as Ft601Lost on the next USB op.
     """
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
@@ -2647,6 +2650,9 @@ def serve(dev, image, tunnel=None, stop=None, ready=None):
     while True:
         if _stopped(stop):
             return
+        if reload is not None and reload.is_set():
+            reload.clear()
+            dev.write(swap_words(pack_reload()))
         # A tunnel reply can sit in front of a disk burst, or inside one
         # if the two directions met in the same read. Take it before the
         # disk parser, and again from whatever take_burst steps over.
@@ -2928,6 +2934,7 @@ class DiskServer:
         self._relay = relay
         self._stop = threading.Event()
         self._ready = threading.Event()
+        self._reload = threading.Event()
         self._lock = threading.Lock()
         self._thread = None
         self._dev = None
@@ -2947,6 +2954,7 @@ class DiskServer:
                 raise RuntimeError("disk server is already running")
             self._stop.clear()
             self._ready.clear()
+            self._reload.clear()
             self.error = None
             self._image = load_image(self._image_path) if self._load else open_image(self._image_path)
             self._tunnel = None
@@ -2997,12 +3005,19 @@ class DiskServer:
             _LIVE_SERVERS.discard(self)
             self._release()
 
+    def reload(self):
+        """Ask the FPGA to IPROG-reload. Fire-and-forget; no reply is expected."""
+        if self.running:
+            self._reload.set()          # serve loop owns the device; race-free
+        else:
+            send_reload(self._lib)      # inline open->send->close (user's pick)
+
     def _run(self):
         try:
             self._dev = open_ft601(self._lib, wait=False)
             self._dev.stop_flag = self._stop
             serve(self._dev, self._image, self._tunnel, stop=self._stop,
-                  ready=self._ready)
+                  ready=self._ready, reload=self._reload)
         except Ft601Lost as exc:
             self.error = exc
         except Exception as exc:
