@@ -28,7 +28,7 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
                                wire_to_words, DiskServer, RelayCollision, TunnelHub,
                                _offer_hello,
-                               RELAY_IDLE, probe_gateware, relay_end,
+                               RELAY_IDLE, probe_gateware, relay_end, main,
                                Ft601Missing, OP_RELOAD, pack_reload, send_reload)
 
 
@@ -649,6 +649,12 @@ class ReloadTests(unittest.TestCase):
             server.start()
             self.assertFalse(server._reload.is_set())
             server.stop()
+
+    def test_cli_reload_needs_no_image_and_sends(self):
+        with mock.patch.object(sys, "argv", ["nvme_ft601_server.py", "--reload"]), \
+                mock.patch("nvme_ft601_server.send_reload") as sr:
+            main()
+        sr.assert_called_once()
 
 
 class _ProbeDevice:

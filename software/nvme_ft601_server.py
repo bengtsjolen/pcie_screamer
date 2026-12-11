@@ -3061,6 +3061,8 @@ def main():
                         help="TCP port for raw FT601 relay, e.g. 28475. Binds 0.0.0.0, or ADDR:PORT")
     parser.add_argument("--probe", action="store_true",
                         help="Print pcileech or nvme for the loaded gateware, then exit")
+    parser.add_argument("--reload", action="store_true",
+                        help="send OP_RELOAD and exit")
     args = parser.parse_args()
     if args.probe:
         dev = open_ft601(args.lib, wait=False)
@@ -3068,6 +3070,9 @@ def main():
             print(probe_gateware(dev), flush=True)
         finally:
             dev.close()
+        return
+    if args.reload:
+        send_reload(args.lib)
         return
     if not args.image:
         parser.error("the following arguments are required: image")
