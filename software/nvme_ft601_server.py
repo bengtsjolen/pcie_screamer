@@ -129,6 +129,7 @@ OP_TUNNEL = 6
 OP_REPLY = 7
 OP_STREAM = 8
 OP_REG = 9
+OP_RELOAD = 10
 # Beat words, not TLPs. A message holds as many TLPs as fit in this.
 TUNNEL_MAX_WORDS = 1 << 20
 STREAM_MAX_DWORDS = 4 << 20
@@ -266,6 +267,10 @@ def _put_payload(out, n, image, start, nbytes):
 
 def pack_hello(nblocks):
     return HEADER.pack(MAGIC, OP_HELLO, nblocks, BLOCK)
+
+
+def pack_reload():
+    return HEADER.pack(MAGIC, OP_RELOAD, 0, 0)
 
 
 def _tlp_len(fmt_type, nwords):
@@ -2869,6 +2874,19 @@ def open_ft601(libname, wait=False):
             if not wait:
                 raise SystemExit("FT601 (0403:601f) not found")
             time.sleep(0.5)
+
+
+def send_reload(lib):
+    """Fire-and-forget RELOAD frame.
+
+    An IPROG reload kills the FPGA CPU, so no REPLY can ever arrive and
+    none is waited for: open, write the swapped header, close.
+    """
+    dev = open_ft601(lib, wait=False)
+    try:
+        dev.write(swap_words(pack_reload()))
+    finally:
+        dev.close()
 
 
 _LIVE_SERVERS = set()

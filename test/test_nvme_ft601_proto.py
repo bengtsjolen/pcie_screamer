@@ -28,7 +28,8 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
                                wire_to_words, DiskServer, RelayCollision, TunnelHub,
                                _offer_hello,
-                               RELAY_IDLE, probe_gateware, relay_end)
+                               RELAY_IDLE, probe_gateware, relay_end,
+                               Ft601Missing, OP_RELOAD, pack_reload, send_reload)
 
 
 def _leechcore_mrd(addr, nwords, tag):
@@ -498,6 +499,22 @@ class _QuietDevice:
         self.closed = True
 
 
+class _ReloadDevice:
+    def __init__(self):
+        self.written = []
+        self.closed = False
+
+    def write(self, data, n=None):
+        self.written.append(bytes(data[:n] if n is not None else data))
+        return True
+
+    def read_words(self, timeout, link_swapped=True):
+        return []
+
+    def close(self):
+        self.closed = True
+
+
 class _QuietImage:
     closed = False
 
@@ -571,6 +588,28 @@ class StopTests(unittest.TestCase):
             self.assertEqual(caught, [])
             self.assertIs(signal.getsignal(signal.SIGTERM), previous)
             server.stop()
+
+
+class ReloadTests(unittest.TestCase):
+    def test_pack_reload_is_a_four_word_header_with_opcode_ten(self):
+        magic, op, a, b = HEADER.unpack(pack_reload())
+        self.assertEqual(magic, MAGIC)
+        self.assertEqual(op, 10)
+        self.assertEqual((a, b), (0, 0))
+        self.assertEqual(len(pack_reload()), HEADER.size)  # 16, no payload
+
+    def test_send_reload_writes_the_swapped_frame_and_closes(self):
+        dev = _ReloadDevice()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev):
+            send_reload("lib.dummy")
+        self.assertEqual(dev.written, [swap_words(pack_reload())])
+        self.assertTrue(dev.closed)
+
+    def test_send_reload_missing_device_raises(self):
+        with mock.patch("nvme_ft601_server.open_ft601",
+                        side_effect=Ft601Missing("0403:601f not on bus")):
+            with self.assertRaises(Ft601Missing):
+                send_reload("lib.dummy")
 
 
 class _ProbeDevice:
