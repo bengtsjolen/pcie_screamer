@@ -479,6 +479,8 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
  *                    Pairs are PCILeech command or config frames, logical
  *                    order, flags word second with 0x77 in bits 7:0. A read
  *                    pushes one reply word. The answer is opcode 7.
+ *   opcode 10 RELOAD  IPROG-reloads the FPGA from SPI. The frame carries no
+ *                    payload; the CPU does not come back.
  * One request is outstanding at a time. With no HELLO yet, callers fail
  * immediately so boot (server not running) does not wait out the admin timeout.
  */
@@ -491,6 +493,7 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 #define FT_OP_REPLY  7u
 #define FT_OP_STREAM 8u
 #define FT_OP_REG    9u
+#define FT_OP_RELOAD 10u
 #define FT_RX_VALID (1u << 1)
 #define FT_TX_READY (1u << 0)
 
@@ -684,6 +687,9 @@ static void ft_poll(void)
 		ft_recv_word(&sink);
 	} else if (op == FT_OP_REG) {
 		ft_reg(blocks, bsize);
+	} else if (op == FT_OP_RELOAD) {
+		/* IPROG resets the CPU; there is no reply to send. */
+		fpga_reload();
 	} else {
 		ft_drain();
 	}
