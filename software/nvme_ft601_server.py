@@ -2935,6 +2935,7 @@ class DiskServer:
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._reload = threading.Event()
+        self._reload_armed = False
         self._lock = threading.Lock()
         self._thread = None
         self._dev = None
@@ -2955,6 +2956,7 @@ class DiskServer:
             self._stop.clear()
             self._ready.clear()
             self._reload.clear()
+            self._reload_armed = False
             self.error = None
             self._image = load_image(self._image_path) if self._load else open_image(self._image_path)
             self._tunnel = None
@@ -3006,32 +3008,94 @@ class DiskServer:
             self._release()
 
     def reload(self):
-        """Ask the FPGA to IPROG-reload. Fire-and-forget; no reply is expected."""
+        """Ask the FPGA to IPROG-reload, then wait for it and keep serving.
+
+        While running, this asks the serve loop to send the RELOAD frame
+        (fire-and-forget; no reply is expected). The IPROG reset drops the
+        FPGA off the USB bus; DiskServer then waits for re-enumeration
+        (0403:601f) and resumes serving. The reconnect is reload-attributable
+        only: any other device loss (cable pull) stops the server with
+        `error` set, as before. While not running, the frame is sent inline
+        (open -> send -> close on this thread); there is no serve loop to
+        reconnect.
+        """
         if self.running:
+            self._reload_armed = True    # before the request, so the loss it
+                                         # causes is never read as a plain one
             self._reload.set()          # serve loop owns the device; race-free
         else:
             send_reload(self._lib)      # inline open->send->close (user's pick)
+
+    def _close_dev(self, dev):
+        """The cleanup _run() has always done for the device it owned."""
+        if dev is None:
+            return
+        end = getattr(dev, "end_read", None)
+        if end is not None:
+            try:
+                end()
+            except Exception as exc:
+                print(f"ft601 end on stop failed: {exc}", flush=True)
+        dev.close()
+
+    def _wait_for_device(self):
+        """Poll for 0403:601f until it is back, or `_stop` is set.
+
+        Returns the reopened device, or None if stopped while waiting.
+        Never open_ft601(wait=True): that poll checks no stop flag and would
+        wedge stop(). Absence raises SystemExit, a BaseException that
+        `except Exception` does not catch.
+        """
+        while not self._stop.is_set():
+            try:
+                return open_ft601(self._lib, wait=False)
+            except (SystemExit, OSError, Ft601Missing):
+                self._stop.wait(0.5)
+        return None
 
     def _run(self):
         try:
             self._dev = open_ft601(self._lib, wait=False)
             self._dev.stop_flag = self._stop
-            serve(self._dev, self._image, self._tunnel, stop=self._stop,
-                  ready=self._ready, reload=self._reload)
-        except Ft601Lost as exc:
-            self.error = exc
+            while True:
+                try:
+                    serve(self._dev, self._image, self._tunnel, stop=self._stop,
+                          ready=self._ready, reload=self._reload)
+                except Ft601Lost as exc:
+                    if self._stop.is_set() or not self._reload_armed:
+                        self.error = exc
+                        break
+                    # The reload dropped the FPGA off the bus: wait for it
+                    # to re-enumerate and serve again, on this thread.
+                    print(f"FT601 lost after reload (rc={exc}); waiting for "
+                          f"0403:601f", flush=True)
+                    dev, self._dev = self._dev, None
+                    self._close_dev(dev)
+                    dev = self._wait_for_device()
+                    if dev is None:
+                        break            # stopped while waiting: normal exit
+                    self._dev = dev
+                    dev.stop_flag = self._stop
+                    # Keep armed if a reload is still pending (the serve loop
+                    # has not serviced it yet), so the loss it causes
+                    # reconnects too. Known, accepted race: a device loss
+                    # landing between reload() and the serve loop's next poll
+                    # (milliseconds) can be attributed to a non-reload loss if
+                    # a prior reconnect already cleared the armed flag. The
+                    # consequence is the stop-with-error behavior above, not
+                    # a wedge.
+                    if not self._reload.is_set():
+                        self._reload_armed = False
+                    continue
+                except Exception as exc:
+                    self.error = exc
+                    break
+                break
         except Exception as exc:
             self.error = exc
         finally:
             dev, self._dev = self._dev, None
-            if dev is not None:
-                end = getattr(dev, "end_read", None)
-                if end is not None:
-                    try:
-                        end()
-                    except Exception as exc:
-                        print(f"ft601 end on stop failed: {exc}", flush=True)
-                dev.close()
+            self._close_dev(dev)
 
     def _release(self):
         tunnel, self._tunnel = self._tunnel, None

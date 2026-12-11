@@ -29,7 +29,8 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                wire_to_words, DiskServer, RelayCollision, TunnelHub,
                                _offer_hello,
                                RELAY_IDLE, probe_gateware, relay_end, main,
-                               Ft601Missing, OP_RELOAD, pack_reload, send_reload)
+                               Ft601Lost, Ft601Missing, OP_RELOAD, pack_reload,
+                               send_reload)
 
 
 def _leechcore_mrd(addr, nwords, tag):
@@ -594,6 +595,51 @@ def _wire_reload():
     return swap_words(pack_reload())
 
 
+class _LosingDevice:
+    """A device that loses the FT601 on the first read after a RELOAD frame.
+
+    Before the frame it behaves like a quiet pipe, so a test can start the
+    server, ask for a reload, and watch the loss land right after the frame.
+    """
+
+    TIMEOUT_MS = 20
+
+    def __init__(self):
+        self.written = []
+        self.closed = False
+
+    def write(self, data, n=None):
+        self.written.append(bytes(data[:n] if n is not None else data))
+        return True
+
+    def read_words(self, timeout, link_swapped=True):
+        if any(_wire_reload() in w for w in self.written):
+            raise Ft601Lost(1)      # the IPROG reset lands on the next USB op
+        time.sleep(0.01)
+        return []
+
+    def close(self):
+        self.closed = True
+
+
+class _LostDevice:
+    """A device that loses the FT601 on the first read, reload or no reload."""
+
+    TIMEOUT_MS = 20
+
+    def __init__(self):
+        self.closed = False
+
+    def write(self, data, n=None):
+        return True
+
+    def read_words(self, timeout, link_swapped=True):
+        raise Ft601Lost(1)
+
+    def close(self):
+        self.closed = True
+
+
 class ReloadTests(unittest.TestCase):
     def test_pack_reload_is_a_four_word_header_with_opcode_ten(self):
         magic, op, a, b = HEADER.unpack(pack_reload())
@@ -655,6 +701,96 @@ class ReloadTests(unittest.TestCase):
                 mock.patch("nvme_ft601_server.send_reload") as sr:
             main()
         sr.assert_called_once()
+
+    def test_reload_device_loss_reconnects_and_serves_again(self):
+        fake1 = _LosingDevice()
+        fake2 = _QuietDevice()
+        calls = []
+        hellos = []
+
+        def fake_open(libname, wait=False):
+            calls.append(wait)
+            return fake1 if len(calls) == 1 else fake2
+
+        def fake_hello(*args, **kwargs):
+            hellos.append(args)
+            return True
+
+        with mock.patch("nvme_ft601_server.open_ft601", side_effect=fake_open), \
+                mock.patch("nvme_ft601_server.open_image",
+                           return_value=_QuietImage()), \
+                mock.patch("nvme_ft601_server._offer_hello",
+                           side_effect=fake_hello):
+            server = DiskServer("disk.img")
+            server.start()
+            server.reload()
+            deadline = time.time() + 2.0
+            while len(hellos) < 2 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(hellos), 2,
+                             "server did not re-serve after the reload loss")
+            self.assertTrue(server.running)
+            self.assertTrue(fake1.closed)
+            self.assertFalse(fake2.closed)
+            self.assertIsNone(server.error)
+            # The reconnect poll must never use wait=True: it has no stop
+            # flag check and would wedge stop().
+            self.assertEqual(calls, [False, False])
+            server.stop()
+        self.assertTrue(fake2.closed)
+
+    def test_device_loss_without_reload_stops_the_server(self):
+        dev = _LostDevice()
+        image = _QuietImage()
+        calls = []
+
+        def fake_open(libname, wait=False):
+            calls.append(wait)
+            return dev
+
+        with mock.patch("nvme_ft601_server.open_ft601", side_effect=fake_open), \
+                mock.patch("nvme_ft601_server.open_image", return_value=image), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True):
+            server = DiskServer("disk.img")
+            server.start()
+            deadline = time.time() + 2.0
+            while server.running and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(server.running)
+            self.assertIsInstance(server.error, Ft601Lost)
+            self.assertTrue(dev.closed)
+            server.stop()
+        self.assertEqual(calls, [False],
+                         "no reconnect attempt without a reload")
+
+    def test_stop_while_waiting_for_reenumeration_exits_cleanly(self):
+        dev = _LosingDevice()
+        image = _QuietImage()
+        calls = []
+
+        def fake_open(libname, wait=False):
+            calls.append(wait)
+            if len(calls) == 1:
+                return dev
+            # The FPGA has not come back yet: absence, as open_ft601
+            # raises it (SystemExit, a BaseException).
+            raise SystemExit("FT601 (0403:601f) not found")
+
+        with mock.patch("nvme_ft601_server.open_ft601", side_effect=fake_open), \
+                mock.patch("nvme_ft601_server.open_image", return_value=image), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True):
+            server = DiskServer("disk.img")
+            server.start()
+            server.reload()
+            deadline = time.time() + 2.0
+            while len(calls) < 2 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertGreaterEqual(
+                len(calls), 2, "thread never waited for re-enumeration")
+            server.stop()          # no TimeoutError: the wait is stop-aware
+            self.assertFalse(server.running)
+            self.assertIsNone(server.error)
+            self.assertTrue(dev.closed)
 
 
 class _ProbeDevice:
