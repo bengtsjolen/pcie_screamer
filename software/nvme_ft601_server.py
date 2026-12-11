@@ -2445,6 +2445,12 @@ class TunnelHub:
         ok = fn(wire, self._send_relay_bytes)
         if not ok:
             self._send_relay_bytes(_RELAY_FAIL)
+            # A truncated relay write leaves the tunnel engine waiting for the
+            # rest of the frame. The gateware gap watchdog resets it once RX
+            # goes quiet, but that takes a no-progress window; raise resume_disk
+            # now so the serve loop re-HELLOes promptly instead of sitting
+            # through HELLO_PERIOD with the next message eaten as payload.
+            self.resume_disk = True
 
     def _drop_relay(self):
         if self.relay_client is not None:
@@ -2551,16 +2557,18 @@ def _reply_seen(dev, cookie, wait_s, stop=None):
 
 def _offer_hello(dev, hello, label, tries=4, pause=0.002, reply_s=0.15,
                   stop=None):
-    """Send HELLO once the CPU has finished discarding whatever it held.
+    """Send HELLO once the tunnel engine has given up on any stalled frame.
 
     A word that is not the magic makes the firmware drop the FIFO, and a
     HELLO already queued behind that word is dropped with it. A tunnel
-    message that is still short of its word count is not dropped: the
-    steer counts every following word, HELLO included, as payload. The
-    pause is long enough for the firmware's own receive timeout to give
-    up. HELLO then goes out alone, and a register read follows. A reply
-    means the CPU parsed that read, so the HELLO in front of it was parsed
-    too. No reply, both are sent again.
+    message that is still short of its word count is not dropped by the
+    CPU: the steer counts every following word, HELLO included, as
+    payload. Such a frame is abandoned by the engine's own no-progress
+    timeout (the gateware gap watchdog) once RX goes quiet; the reply
+    wait below outlasts that window, so a later HELLO lands on a released
+    steer. HELLO goes out alone, and a register read follows. A reply
+    means the CPU parsed that read, so the HELLO in front of it was
+    parsed too. No reply, both are sent again.
     """
     end = getattr(dev, "end_read", None)
     for attempt in range(tries):

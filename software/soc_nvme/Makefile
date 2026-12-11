@@ -4,6 +4,18 @@ LIBBASE_DIRECTORY ?= $(SOC_DIRECTORY)/software/libbase
 
 include $(SOC_DIRECTORY)/software/common.mak
 
+# common.mak compiles with -ffunction-sections -fdata-sections but never
+# garbage-collects at link time. The BIOS is auto-sized into the gateware ROM
+# (depth = image words), and crossing a 2048-word (8192-byte) BRAM boundary
+# costs two extra RAMB36 on the XC7A35T, which has zero tiles to spare.
+# gc-sections reclaims anything the linker cannot reach.
+LDFLAGS += -Wl,--gc-sections
+
+# -fno-jump-tables: the sparse NVMe-opcode switches make GCC emit a ~90-byte
+# .rodata jump table; an if/else chain is smaller and semantically identical.
+# -fno-asynchronous-unwind-tables: bare-metal BIOS never unwinds.
+CFLAGS += -fno-jump-tables -fno-asynchronous-unwind-tables
+
 OBJECTS = main.o crt0.o
 LSCRIPT = linker.ld
 

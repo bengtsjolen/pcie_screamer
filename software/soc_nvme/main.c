@@ -216,7 +216,7 @@ static void uart_puts(const char *s)
 #ifdef CSR_ICAP_BASE
 static void fpga_reload(void)
 {
-	uart_puts("\r\nfpga reload\r\n");
+	uart_puts("\r\nreload\r\n");
 	icap_addr_write(4);
 	icap_data_write(0xf);
 	icap_write_write(1);
@@ -643,7 +643,7 @@ static void ft_poll(void)
 	}
 	if (op == FT_OP_HELLO && bsize == BLOCK_SIZE && blocks != 0) {
 		disk_blocks = blocks;
-		uart_puts("ft601: blocks=0x");
+		uart_puts("ft601: blk=0x");
 		put_hex(blocks, 8);
 		uart_puts("\r\n");
 	} else if (op == FT_OP_TUNNEL || op == FT_OP_REPLY) {
@@ -1614,9 +1614,9 @@ static void controller_enable(void)
 
 	NVME_REG(REG_CSTS) = CSTS_RDY;
 	enabled = 1;
-	uart_puts("nvme: enabled, asqs=");
+	uart_puts("nvme: on, aq=");
 	put_hex(asq.size, 4);
-	uart_puts(" acqs=");
+	uart_puts(" acq=");
 	put_hex(acq.size, 4);
 	uart_puts("\r\n");
 }
@@ -1635,7 +1635,7 @@ static void controller_disable(void)
 	NVME_REG(REG_CSTS) = 0;
 	enabled = 0;
 	io_sq_ready = io_cq_ready = 0;
-	uart_puts("nvme: disabled\r\n");
+	uart_puts("nvme: off\r\n");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1656,13 +1656,13 @@ int main(void)
 	 * having enabled MSI in config space. */
 	pcie_msi_enable_write(1);
 
-	uart_puts("\r\nNVMe Squirrel controller\r\n");
+	uart_puts("\r\nNVMe\r\n");
 #ifdef CSR_ICAP_BASE
-	uart_puts("uart: r reloads the bitstream\r\n");
+	uart_puts("uart: r reloads\r\n");
 #endif
-	uart_puts("blocks=0x");
+	uart_puts("blk=0x");
 	put_hex(namespace_blocks(), 8);
-	uart_puts(" (512B)\r\n");
+	uart_puts("\r\n");
 
 	for (;;) {
 		uint32_t cc  = NVME_REG(REG_CC);
@@ -1709,8 +1709,8 @@ int main(void)
 		/* Low-rate heartbeat so the console shows liveness. */
 		if ((++hb & 0x3fffff) == 0) {
 			uart_puts("cc=0x");   put_hex(cc, 8);
-			uart_puts(" csts=0x"); put_hex(NVME_REG(REG_CSTS), 8);
-			uart_puts(" link=0x"); put_hex(pcie_phy_link_status_read(), 8);
+			uart_puts(" cs=0x"); put_hex(NVME_REG(REG_CSTS), 8);
+			uart_puts(" lk=0x"); put_hex(pcie_phy_link_status_read(), 8);
 			uart_puts("\r\n");
 		}
 	}

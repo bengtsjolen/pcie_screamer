@@ -766,6 +766,32 @@ class RelayTests(unittest.TestCase):
         finally:
             hub.close()
 
+    def test_a_failed_relay_write_resyncs_the_tunnel(self):
+        # A relay write that truncates leaves the FT601 tunnel engine waiting
+        # for the rest of the frame, and the next HELLO would be eaten as its
+        # payload. A failed write must raise resume_disk the same way a
+        # dropped client does, so the serve loop HELLOes again promptly instead
+        # of sitting through the 20 s HELLO period. A successful write must not.
+        hub = TunnelHub(relay="127.0.0.1:0")
+        try:
+            class OkDev:
+                def relay(self, wire, emit):
+                    return True
+
+            class FailDev:
+                def relay(self, wire, emit):
+                    return False
+
+            hub.relay_wire = b"\x00" * 32
+            hub.serve_relay(OkDev(), [])
+            self.assertFalse(hub.resume_disk)
+
+            hub.relay_wire = b"\x00" * 32
+            hub.serve_relay(FailDev(), [])
+            self.assertTrue(hub.resume_disk)
+        finally:
+            hub.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -669,6 +669,36 @@ class TestFt601Tunnel(unittest.TestCase):
         self.assertEqual(disk, [])
         self.assertEqual(tx, _to_link([0x55, FT_MAGIC, FT_OP_REPLY, 0x33, 0]))
 
+    def test_a_truncated_tunnel_frame_does_not_wedge_the_next_hello(self):
+        # A TUNNEL header that claims more payload words than the host ever
+        # sends leaves the engine counting words that never arrive. Without a
+        # no-progress timeout the engine stays busy forever and the steer keeps
+        # feeding every later frame, HELLO included, in as payload. With the
+        # gap timeout the engine gives up, the steer releases, and HELLO lands.
+        ep = _MockEndpoint()
+        dut = Ft601Tunnel(ep, timeout_cycles=200, peek_timeout=30,
+                          gap_timeout_cycles=60)
+        cpu = []
+        truncated = [FT_MAGIC, FT_OP_TUNNEL, 0x77, 40]
+        hello = [FT_MAGIC, 1, 128, 512]
+
+        def host():
+            yield dut.cpu_rx_ready.eq(1)
+            yield dut.tx_ready.eq(1)
+            yield from _send(dut, truncated)
+            for _ in range(400):
+                yield
+            yield from _send(dut, hello)
+            for _ in range(400):
+                yield
+
+        def watch():
+            yield from _beats(dut.cpu_rx_valid, dut.cpu_rx_ready,
+                              dut.cpu_rx_data, cpu, 1200)
+
+        _run(dut, [host(), watch()])
+        self.assertEqual(cpu, hello)
+
 
 class _Phy(Module):
     def __init__(self):

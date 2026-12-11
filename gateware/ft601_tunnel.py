@@ -73,6 +73,11 @@ STREAM_FIFO = 4096
 # rest of the stream. Disk replies do not use this FIFO.
 STREAM_BURST = 512
 STREAM_ISSUE = 4
+# No RX word for this long while a TUNNEL frame is mid-receipt means the host
+# stalled mid-frame (a truncated write). The engine gives the frame up and
+# returns to HUNT so the next message is not eaten as payload. 8_000_000
+# cycles is 64 ms at the 125 MHz user clock.
+GAP_TIMEOUT_CYCLES = 8_000_000
 
 ST_OK = 0
 ST_BAD = 1
@@ -88,7 +93,7 @@ _MWR64 = 0x60
 class TunnelEngine(Module):
     """One TUNNEL message in, one REPLY message out, via a crossbar master."""
 
-    def __init__(self, port, timeout_cycles):
+    def __init__(self, port, timeout_cycles, gap_timeout_cycles=1_000_000):
         adr_width = len(port.source.adr)
         self.requester_id = Signal(16)
         self.take = Signal()
@@ -137,6 +142,9 @@ class TunnelEngine(Module):
         wait = Signal(max=timeout_cycles)
         wr_wait = Signal(max=timeout_cycles)
         rst_cnt = Signal(3)
+        # No-progress watchdog for a TUNNEL frame mid-receipt (see GAP).
+        gap = Signal(max=gap_timeout_cycles)
+        rx_wait = Signal()
         swapped = Signal(32)
         reply_b = Signal(32)
         reply_valid = Signal()
@@ -506,6 +514,23 @@ class TunnelEngine(Module):
                               usb.ongoing("B_LO") | usb.ongoing("B_HI") | usb.ongoing("EAT") |
                               usb.ongoing("S_COOKIE") | usb.ongoing("S_COUNT") |
                               usb.ongoing("S_ADDR0") | usb.ongoing("S_ADDR1")),
+            rx_wait.eq(usb.ongoing("COOKIE") | usb.ongoing("NWORDS") |
+                       usb.ongoing("B_LO") | usb.ongoing("B_HI") | usb.ongoing("EAT")),
+        ]
+
+        # The no-progress watchdog. It only runs while a TUNNEL frame is being
+        # received. Any accepted word resets it; a stretch of silence with no
+        # word at all accumulates it, and the payload states give the frame up
+        # when it expires (see GAP). Outside a frame it is held at zero so a
+        # stale count can never fire early.
+        self.sync += [
+            If(~rx_wait,
+                gap.eq(0),
+            ).Elif(self.rx_valid & self.rx_ready,
+                gap.eq(0),
+            ).Elif(gap != gap_timeout_cycles - 1,
+                gap.eq(gap + 1),
+            ),
         ]
 
         usb.act("HUNT",
@@ -533,14 +558,20 @@ class TunnelEngine(Module):
         )
         usb.act("COOKIE",
             self.rx_ready.eq(1),
-            If(self.rx_valid,
+            If(gap == gap_timeout_cycles - 1,
+                NextValue(rst_cnt, 0),
+                NextState("GAP"),
+            ).Elif(self.rx_valid,
                 NextValue(cookie, self.rx_data),
                 NextState("NWORDS"),
             ),
         )
         usb.act("NWORDS",
             self.rx_ready.eq(1),
-            If(self.rx_valid,
+            If(gap == gap_timeout_cycles - 1,
+                NextValue(rst_cnt, 0),
+                NextState("GAP"),
+            ).Elif(self.rx_valid,
                 NextValue(nwords, self.rx_data),
                 NextValue(got, 0),
                 NextValue(tlp_n, 0),
@@ -579,7 +610,10 @@ class TunnelEngine(Module):
         usb.act("B_LO",
             *pipe(True),
             self.rx_ready.eq(1),
-            If(self.rx_valid,
+            If(gap == gap_timeout_cycles - 1,
+                NextValue(rst_cnt, 0),
+                NextState("GAP"),
+            ).Elif(self.rx_valid,
                 NextValue(beat, self.rx_data),
                 NextValue(got, got + 1),
                 NextState("B_HI"),
@@ -590,7 +624,10 @@ class TunnelEngine(Module):
             self.rx_ready.eq(1),
             tlp_wr.adr.eq(tlp_n),
             tlp_wr.dat_w.eq(beat),
-            If(self.rx_valid,
+            If(gap == gap_timeout_cycles - 1,
+                NextValue(rst_cnt, 0),
+                NextState("GAP"),
+            ).Elif(self.rx_valid,
                 NextValue(got, got + 1),
                 If((self.rx_data[24:32] != 0x77) | (self.rx_data[16:18] != 0) |
                    (tlp_n == MAX_TLP),
@@ -614,11 +651,27 @@ class TunnelEngine(Module):
         usb.act("EAT",
             *pipe(True),
             self.rx_ready.eq(got != nwords),
-            If(got == nwords,
+            If(gap == gap_timeout_cycles - 1,
+                NextValue(rst_cnt, 0),
+                NextState("GAP"),
+            ).Elif(got == nwords,
                 NextValue(parsed, 1),
                 NextState("R_WAIT"),
             ).Elif(self.rx_valid,
                 NextValue(got, got + 1),
+            ),
+        )
+        usb.act("GAP",
+            # The host stopped mid-frame. Pulse the crossbar reset to drop any
+            # outstanding tags, drain a late completion, then hand the pipe
+            # back so the next message is not eaten as this frame's payload.
+            NextValue(rst_cnt, rst_cnt + 1),
+            self.ctrl_rst.eq(rst_cnt < 4),
+            port.sink.ready.eq(1),
+            If(rst_cnt == 7,
+                NextValue(self.busy, 0),
+                NextValue(status, ST_BAD),
+                NextState("HUNT"),
             ),
         )
         usb.act("HEAD",
@@ -983,9 +1036,11 @@ class Ft601Tunnel(Module):
     link's own swap cancels and the host copies the USB bytes.
     """
 
-    def __init__(self, endpoint, timeout_cycles=1_000_000, peek_timeout=65_536):
+    def __init__(self, endpoint, timeout_cycles=1_000_000, peek_timeout=65_536,
+                 gap_timeout_cycles=GAP_TIMEOUT_CYCLES):
         self.port = port = endpoint.crossbar.get_master_port()
-        self.submodules.engine = engine = TunnelEngine(port, timeout_cycles)
+        self.submodules.engine = engine = TunnelEngine(port, timeout_cycles,
+                                                       gap_timeout_cycles)
         self.requester_id = engine.requester_id
         self.ctrl_rst = engine.ctrl_rst
         self.receiving = engine.receiving
