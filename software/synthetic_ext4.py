@@ -110,18 +110,21 @@ def _choose_ipg(groups, file_count):
 def _extent_reserve_blocks(groups, file_sizes):
     """Upper bound on the leaf/index blocks every file's extent tree needs.
 
-    File data is placed contiguously across group free ranges, so a file
-    touches at most ``ceil(file_blocks / BLOCKS_PER_GROUP) + 1`` groups
-    regardless of total volume size. Each extent covers at most
-    ``BLOCKS_PER_GROUP`` blocks; leaves hold ``_EXTENTS_PER_BLOCK`` extents
-    each and index nodes hold ``_EXTENTS_PER_BLOCK`` pointers each.
+    File data is placed contiguously across group free ranges, one run per
+    group, and a file touches at most ``groups`` runs regardless of its size;
+    the ``+ groups`` term is that safe per-group run bound (a single run can
+    start at the last block of one free range and span into the next, so
+    ``ceil(file_blocks / BLOCKS_PER_GROUP) + 1`` would undercount). Each
+    extent covers at most one run; leaves hold ``_EXTENTS_PER_BLOCK`` extents
+    each and index nodes hold ``_EXTENTS_PER_BLOCK`` pointers each. The caller
+    rejects a reserve that cannot fit group 0.
     """
     reserve = 0
     for size in file_sizes:
         file_blocks = _ceil_div(size, BLOCK_SIZE)
         if file_blocks == 0:
             continue
-        extents = _ceil_div(file_blocks, BLOCKS_PER_GROUP) + 1
+        extents = _ceil_div(file_blocks, BLOCKS_PER_GROUP) + groups
         leaves = _ceil_div(extents, _EXTENTS_PER_BLOCK)
         index_blocks = _ceil_div(leaves, _EXTENTS_PER_BLOCK)
         reserve += leaves + index_blocks

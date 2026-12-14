@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from bisect import bisect_right
 from pathlib import Path
 from unittest import mock
 
@@ -487,6 +488,24 @@ class TestSyntheticMultiGroup(_SyntheticTest):
         self.addCleanup(a.close); self.addCleanup(b.close)
         self.assertEqual(a._meta, b._meta)
         self.assertEqual(len(a), len(b))
+
+    def test_extent_reserve_does_not_overlap_data_runs(self):
+        sizes = (44_592_807, 44_531_712)   # the re-review counterexample
+        paths = []
+        for i, n in enumerate(sizes):
+            p = self.root / f"reserve{i}.bin"
+            with open(p, "wb") as f:
+                f.truncate(n * 4096)
+            paths.append(str(p))
+        img = SyntheticExt4(paths)
+        self.addCleanup(img.close)
+        starts = img._run_starts
+        for block in img._meta:
+            i = bisect_right(starts, block) - 1
+            if i >= 0:
+                first, end, _, _ = img._runs[i]
+                self.assertFalse(first <= block < end,
+                                 f"metadata block {block} overlaps a data run")
 
 
 if __name__ == "__main__":
