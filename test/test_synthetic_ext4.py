@@ -432,6 +432,34 @@ class TestSyntheticMultiGroup(_SyntheticTest):
         self.assertEqual(_read_inode_range(img, 11, 2 << 30, 12),
                          b"MARK" + (2 << 30).to_bytes(8, "little"))
 
+    def test_depth_two_extent_tree(self):
+        # One file spanning >1360 groups forces >1360 extents and therefore a
+        # depth-2 tree (5+ leaf blocks behind a single index block). The source
+        # is sparse and only its metadata is built; e2fsck is skipped for this
+        # huge volume.
+        size = 200 << 30
+        p = self.root / "deep.bin"
+        with open(p, "wb") as f:
+            f.truncate(size)
+            for off in (0, 100 << 30, size - 128):
+                f.seek(off); f.write(b"MARK" + off.to_bytes(8, "little"))
+        img = SyntheticExt4([str(p)])
+        self.addCleanup(img.close)
+        inode = _inode_bytes(img, 11)
+        self.assertEqual(struct.unpack_from("<H", inode, 0x28 + 6)[0], 2)  # depth
+        self.assertEqual(struct.unpack_from("<I", inode, 0x6C)[0], size >> 32)
+        ex = _extents(img, 11)
+        self.assertGreater(len(ex), 1360)
+        self.assertEqual(sum(length for _, _, length in ex), size // 4096)
+        self.assertEqual(ex[0][0], 0)
+        for a, b in zip(ex, ex[1:]):
+            self.assertEqual(a[0] + a[2], b[0])      # contiguous logical map
+            self.assertLessEqual(a[1] + a[2], b[1])  # no physical overlap
+        self.assertEqual(_read_inode_range(img, 11, 100 << 30, 12),
+                         b"MARK" + (100 << 30).to_bytes(8, "little"))
+        self.assertEqual(_read_inode_range(img, 11, size - 128, 12),
+                         b"MARK" + (size - 128).to_bytes(8, "little"))
+
     def test_35gb_workload_builds_without_reading_data(self):
         big = self.root / "installer.zip"
         with open(big, "wb") as f:
