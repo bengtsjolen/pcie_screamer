@@ -314,5 +314,151 @@ class TestSyntheticData(_SyntheticTest):
         self.assertEqual(len(a), len(b))
 
 
+def _inode_bytes(img, ino):
+    ipg = struct.unpack_from("<I", img._meta[0], 1024 + 0x28)[0]
+    g, i = (ino - 1) // ipg, (ino - 1) % ipg
+    desc = g * 32
+    gdt = img._meta[1 + desc // 4096]
+    it = struct.unpack_from("<I", gdt, desc % 4096 + 0x08)[0]
+    return img._meta[it + i * 256 // 4096][(i * 256) % 4096:(i * 256) % 4096 + 256]
+
+
+def _extents(img, ino):
+    """Return [(logical, physical, length)] by walking the inode extent tree."""
+    inode = _inode_bytes(img, ino)
+    root = inode[0x28:0x28 + 60]
+    out = []
+
+    def walk(buf, depth):
+        magic, entries, _max, stored_depth = struct.unpack_from("<HHHH", buf, 0)
+        assert magic == 0xF30A and stored_depth == depth
+        for i in range(entries):
+            off = 12 + i * 12
+            if depth == 0:
+                logical, length, hi, lo = struct.unpack_from("<IHHI", buf, off)
+                actual = length if length <= 32768 else length - 32768
+                out.append((logical, (hi << 32) | lo, actual))
+            else:
+                _logical, leaf_lo, leaf_hi = struct.unpack_from("<IIH", buf, off)
+                walk(img._meta[(leaf_hi << 32) | leaf_lo], depth - 1)
+
+    walk(root, struct.unpack_from("<H", root, 6)[0])
+    return out
+
+
+def _read_inode_range(img, ino, offset, n):
+    """Map a byte range through _extents and return bytes read via img."""
+    end = offset + n
+    out = bytearray()
+    for logical, physical, length in _extents(img, ino):
+        start = logical * 4096
+        stop = start + length * 4096
+        take_start = max(offset, start)
+        take_end = min(end, stop)
+        if take_start < take_end:
+            src = physical * 4096 + (take_start - start)
+            out += img[src:src + (take_end - take_start)]
+    if len(out) != n:
+        raise AssertionError(f"extent map covered {len(out)} of {n} bytes")
+    return bytes(out)
+
+
+def _write_metadata(img, path):
+    """Create a sparse file of len(img) and write only img._meta blocks."""
+    with open(path, "wb") as f:
+        f.truncate(len(img))
+        for block, data in img._meta.items():
+            f.seek(block * 4096)
+            f.write(data)
+
+
+class TestSyntheticMultiGroup(_SyntheticTest):
+    def test_multi_group_file_spans_metadata_gap(self):
+        p = self.root / "big.bin"
+        with open(p, "wb") as f:
+            f.truncate(140 << 20)
+            for off in (1 << 20, 130 << 20, (140 << 20) - 64):
+                f.seek(off); f.write(b"MARK" + off.to_bytes(8, "little"))
+        img = SyntheticExt4([str(p)])
+        self.addCleanup(img.close)
+        ex = _extents(img, 11)
+        self.assertGreaterEqual(len(ex), 2)
+        self.assertEqual(sum(length for _, _, length in ex),
+                         (140 << 20) // 4096)
+        edge = (ex[0][0] + ex[0][2]) * 4096
+        with open(p, "r+b") as f:
+            f.seek(edge - 4)
+            f.write(b"EDGE")
+            f.seek(edge)
+            f.write(b"NEXT")
+        _write_metadata(img, self.img_path)
+        subprocess.run([E2FSCK, "-fn", self.img_path], check=True)
+        self.assertEqual(_read_inode_range(img, 11, edge - 4, 8), b"EDGENEXT")
+        self.assertEqual(_read_inode_range(img, 11, 130 << 20, 12),
+                         b"MARK" + (130 << 20).to_bytes(8, "little"))
+
+    def test_backup_super_and_gdt_in_sparse_groups(self):
+        p = self.root / "big.bin"
+        with open(p, "wb") as f:
+            f.truncate(1 << 30)
+        img = SyntheticExt4([str(p)])
+        self.addCleanup(img.close)
+        for group in (1, 3, 5, 7):
+            start = group * 32768
+            sb = img._meta[start]
+            self.assertEqual(struct.unpack_from("<H", sb, 0x38)[0], 0xEF53)
+            self.assertEqual(struct.unpack_from("<H", sb, 0x5A)[0], group)
+            gdt = img._meta[start + 1]
+            self.assertEqual(gdt, img._meta[1])
+
+    def test_4gib_file_has_large_file_and_depth_one_extents(self):
+        size = (4 << 30) + (5 << 20)
+        p = self.root / "huge.bin"
+        with open(p, "wb") as f:
+            f.truncate(size)
+            for off in (0, 2 << 30, size - 128):
+                f.seek(off); f.write(b"MARK" + off.to_bytes(8, "little"))
+        img = SyntheticExt4([str(p)])
+        self.addCleanup(img.close)
+        inode = _inode_bytes(img, 11)
+        self.assertEqual(struct.unpack_from("<I", inode, 0x6C)[0], 1)
+        self.assertEqual(struct.unpack_from("<H", inode, 0x28 + 6)[0], 1)  # depth
+        ex = _extents(img, 11)
+        self.assertGreater(len(ex), 4)
+        self.assertGreater(struct.unpack_from("<I", inode, 0x1C)[0],
+                           (size // 4096) * 8)      # leaf block counted
+        _write_metadata(img, self.img_path)
+        subprocess.run([E2FSCK, "-fn", self.img_path], check=True)
+        self.assertEqual(_read_inode_range(img, 11, 2 << 30, 12),
+                         b"MARK" + (2 << 30).to_bytes(8, "little"))
+
+    def test_35gb_workload_builds_without_reading_data(self):
+        big = self.root / "installer.zip"
+        with open(big, "wb") as f:
+            f.truncate(35 << 30)
+        variants = []
+        for i in range(4):
+            p = self.root / f"variant{i}.img"
+            with open(p, "wb") as f:
+                f.truncate(10 << 20)
+            variants.append(str(p))
+        with mock.patch("os.pread",
+                        side_effect=AssertionError("read at build")):
+            img = SyntheticExt4([str(big)] + variants)
+            self.assertEqual(img.file_count, 5)
+            self.assertEqual(img.data_bytes, (35 << 30) + 4 * (10 << 20))
+            self.assertGreater(len(img) // (4096 * 32768), 250)
+            img.close()
+
+    def test_multi_group_build_is_deterministic(self):
+        p = self.root / "big.bin"
+        with open(p, "wb") as f:
+            f.truncate(140 << 20)
+        a = SyntheticExt4([str(p)]); b = SyntheticExt4([str(p)])
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        self.assertEqual(a._meta, b._meta)
+        self.assertEqual(len(a), len(b))
+
+
 if __name__ == "__main__":
     unittest.main()

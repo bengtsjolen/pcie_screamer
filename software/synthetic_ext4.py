@@ -107,11 +107,32 @@ def _choose_ipg(groups, file_count):
         ipg *= 2
 
 
+def _extent_reserve_blocks(groups, file_sizes):
+    """Upper bound on the leaf/index blocks every file's extent tree needs.
+
+    A file's data is at most one run per group, so it yields at most ``groups``
+    extents; each extent covers at most ``BLOCKS_PER_GROUP`` blocks, so
+    ``ceil(file_blocks / BLOCKS_PER_GROUP) + groups`` is a safe upper bound on
+    the number of extents. Leaves hold ``_EXTENTS_PER_BLOCK`` extents each and
+    index nodes hold ``_EXTENTS_PER_BLOCK`` pointers each.
+    """
+    reserve = 0
+    for size in file_sizes:
+        file_blocks = _ceil_div(size, BLOCK_SIZE)
+        if file_blocks == 0:
+            continue
+        extents = _ceil_div(file_blocks, BLOCKS_PER_GROUP) + groups
+        leaves = _ceil_div(extents, _EXTENTS_PER_BLOCK)
+        index_blocks = _ceil_div(leaves, _EXTENTS_PER_BLOCK)
+        reserve += leaves + index_blocks
+    return reserve
+
+
 def _metadata_blocks(blocks, file_sizes):
     """Count the metadata blocks a volume of ``blocks`` blocks needs.
 
-    ``file_sizes`` is unused here: depth-0 extents need no leaf/index blocks,
-    so only Task 4 (multi-group, depth-1/2 trees) consumes it.
+    Includes the extent-tree leaf/index reserve so the size estimate leaves
+    room for every file's depth-1/2 tree blocks alongside its data.
     """
     groups = _groups_for(blocks)
     file_count = len(file_sizes)
@@ -123,6 +144,7 @@ def _metadata_blocks(blocks, file_sizes):
     total += (groups - 1) * (2 + itable_blocks)         # other groups
     total += (_sparse_super_count(groups) - 1) * (1 + gdt_blocks)  # backups
     total += 1                                          # root directory
+    total += _extent_reserve_blocks(groups, file_sizes)  # extent trees
     return total
 
 
@@ -246,6 +268,11 @@ def _pack_extent_header(entries, max_entries, depth):
 def _pack_extent(logical, length, start_hi, start_lo):
     """One 12-byte depth-0 extent record."""
     return struct.pack("<IHHI", logical, length, start_hi, start_lo)
+
+
+def _pack_index(logical, block_lo, block_hi=0):
+    """One 12-byte extent index record (points at a leaf or index block)."""
+    return struct.pack("<IIHH", logical, block_lo, block_hi, 0)
 
 
 def _pack_desc(bb, ib, itable, free_blocks, free_inodes, used_dirs):
@@ -413,9 +440,10 @@ class SyntheticExt4:
         meta[root_block] = bytes(buf)
 
     def _build_metadata(self):
-        """Build every metadata block: superblock, GDT, bitmaps, inode tables,
-        and the root directory. File data is placed in group 0 and described by
-        depth-0 extents; the file bytes are served from the source files on
+        """Build every metadata block: superblocks, GDT, bitmaps, inode tables,
+        the root directory, and each file's extent tree. File data is spread
+        across all groups (one contiguous run per group) and described by depth
+        0/1/2 extent trees; the file bytes are served from the source files on
         read, so no source contents are read here.
         """
         blocks = self._blocks
@@ -449,7 +477,7 @@ class SyntheticExt4:
         # The root directory occupies the first block after group 0's metadata.
         root_block = layouts[0]["itable"] + itable_blocks
 
-        # Allocate every metadata block as a zeroed bytearray.
+        # Allocate every fixed metadata block as a zeroed bytearray.
         meta = {}
         for g in range(groups):
             L = layouts[g]
@@ -479,38 +507,164 @@ class SyntheticExt4:
             block_bitmaps[g][bit // 8] |= 1 << (bit % 8)
             used_blocks[g] += 1
 
+        def mark_range(start, count):
+            """Mark ``count`` blocks from ``start`` used, in bulk (whole bytes)."""
+            while count > 0:
+                g = start // BLOCKS_PER_GROUP
+                bit = start - g * BLOCKS_PER_GROUP
+                seg = min(count, BLOCKS_PER_GROUP - bit)
+                bm = block_bitmaps[g]
+                first_byte = bit // 8
+                last_bit = bit + seg - 1
+                last_byte = last_bit // 8
+                if first_byte == last_byte:
+                    lo, hi = bit % 8, last_bit % 8
+                    bm[first_byte] |= ((1 << (hi + 1)) - 1) ^ ((1 << lo) - 1)
+                else:
+                    bm[first_byte] |= ((1 << 8) - 1) ^ ((1 << (bit % 8)) - 1)
+                    if last_byte - first_byte > 1:
+                        bm[first_byte + 1:last_byte] = \
+                            b"\xff" * (last_byte - first_byte - 1)
+                    bm[last_byte] |= (1 << (last_bit % 8 + 1)) - 1
+                used_blocks[g] += seg
+                start += seg
+                count -= seg
+
+        def clear_range(start, count):
+            """Mark ``count`` blocks from ``start`` free (unused reserve only)."""
+            while count > 0:
+                g = start // BLOCKS_PER_GROUP
+                bit = start - g * BLOCKS_PER_GROUP
+                seg = min(count, BLOCKS_PER_GROUP - bit)
+                bm = block_bitmaps[g]
+                first_byte = bit // 8
+                last_bit = bit + seg - 1
+                last_byte = last_bit // 8
+                if first_byte == last_byte:
+                    lo, hi = bit % 8, last_bit % 8
+                    mask = ((1 << (hi + 1)) - 1) ^ ((1 << lo) - 1)
+                    bm[first_byte] &= ~mask & 0xFF
+                else:
+                    bm[first_byte] &= ((1 << (bit % 8)) - 1)
+                    if last_byte - first_byte > 1:
+                        bm[first_byte + 1:last_byte] = \
+                            b"\x00" * (last_byte - first_byte - 1)
+                    bm[last_byte] &= ~((1 << (last_bit % 8 + 1)) - 1) & 0xFF
+                used_blocks[g] -= seg
+                start += seg
+                count -= seg
+
         for block in meta:
             mark_block(block)
         final_g = groups - 1
         for bit in range(blocks - final_g * BLOCKS_PER_GROUP, BLOCKS_PER_GROUP):
             block_bitmaps[final_g][bit // 8] |= 1 << (bit % 8)
 
-        # Group 0's free block ranges after the metadata and root blocks.
-        # Task 4 generalizes this to every group; here data must fit group 0.
-        group0_end = BLOCKS_PER_GROUP if groups > 1 else blocks
-        free_ranges = [(root_block + 1, group0_end)]
+        # Reserve room for every file's leaf/index blocks at the head of group
+        # 0's free area so a full-size file cannot consume them. Whatever is
+        # not used is returned below once each tree is built.
+        reserve = _extent_reserve_blocks(groups, [s.size for s in self._sources])
+        reserve_start = root_block + 1
+        mark_range(reserve_start, reserve)
 
-        # Place each file's data contiguously in group 0 (one run per file).
+        # Free data ranges per group: everything after that group's inode table
+        # (and after the reserve in group 0).
+        free_ranges = []
+        for g in range(groups):
+            start = layouts[g]["itable"] + itable_blocks
+            if g == 0:
+                start = reserve_start + reserve
+            end = min((g + 1) * BLOCKS_PER_GROUP, blocks)
+            if end > start:
+                free_ranges.append((start, end))
+
+        # Place each file's data contiguously across groups: one run (and one
+        # extent) per group, in group order.
         runs = []
-        first_block_by_index = {}
-        cursor = free_ranges[0][0]
-        range_end = free_ranges[0][1]
+        file_runs = [None] * self.file_count
+        gi = 0
+        pos = free_ranges[0][0]
         for i, source in enumerate(self._sources):
-            data_blocks = _ceil_div(source.size, BLOCK_SIZE)
-            if data_blocks == 0:
+            need = _ceil_div(source.size, BLOCK_SIZE)
+            if need == 0:
+                file_runs[i] = []
                 continue
-            if range_end - cursor < data_blocks:
-                raise ValueError(
-                    "data does not fit group 0; multi-group placement lands in Task 4")
-            first = cursor
-            last = cursor + data_blocks
-            for b in range(first, last):
-                mark_block(b)
-            runs.append((first, last, i, 0))
-            first_block_by_index[i] = first
-            cursor = last
+            fr = []
+            logical = 0
+            while need > 0:
+                while gi < len(free_ranges) and pos >= free_ranges[gi][1]:
+                    gi += 1
+                    if gi < len(free_ranges):
+                        pos = free_ranges[gi][0]
+                if gi >= len(free_ranges):
+                    raise ValueError("volume is too small for the source files")
+                start, end = free_ranges[gi]
+                take = min(need, end - pos)
+                mark_range(pos, take)
+                fr.append((pos, take))
+                runs.append((pos, pos + take, i, logical))
+                logical += take
+                pos += take
+                need -= take
+            file_runs[i] = fr
         self._runs = runs
         self._run_starts = tuple(r[0] for r in runs)
+
+        # Build each file's extent tree, allocating leaf/index blocks from the
+        # reserve. Leaf and index blocks are written into ``meta`` so they are
+        # part of the image and were already marked used by the reserve above.
+        reserve_cursor = reserve_start
+
+        def build_tree(extents):
+            nonlocal reserve_cursor
+            n = len(extents)
+            if n <= 4:
+                return (_pack_extent_header(n, 4, 0)
+                        + b"".join(_pack_extent(*e) for e in extents), 0)
+
+            leaves = _ceil_div(n, _EXTENTS_PER_BLOCK)
+            leaf_first = []
+            leaf_blocks = []
+            for li in range(leaves):
+                chunk = extents[li * _EXTENTS_PER_BLOCK:(li + 1) * _EXTENTS_PER_BLOCK]
+                leaf_first.append(chunk[0][0])
+                leaf_blocks.append(
+                    _pack_extent_header(len(chunk), _EXTENTS_PER_BLOCK, 0)
+                    + b"".join(_pack_extent(*e) for e in chunk))
+            leaf_addrs = list(range(reserve_cursor, reserve_cursor + leaves))
+            reserve_cursor += leaves
+            allocated = leaves
+
+            if leaves <= 4:
+                i_block = _pack_extent_header(leaves, 4, 1) + b"".join(
+                    _pack_index(leaf_first[li], leaf_addrs[li])
+                    for li in range(leaves))
+            else:
+                nindex = _ceil_div(leaves, _EXTENTS_PER_BLOCK)
+                if nindex > 4:
+                    raise ValueError("extent tree too deep")
+                index_blocks = []
+                index_first = []
+                for ii in range(nindex):
+                    idx = list(range(ii * _EXTENTS_PER_BLOCK,
+                                      min((ii + 1) * _EXTENTS_PER_BLOCK, leaves)))
+                    index_first.append(leaf_first[idx[0]])
+                    index_blocks.append(
+                        _pack_extent_header(len(idx), _EXTENTS_PER_BLOCK, 1)
+                        + b"".join(_pack_index(leaf_first[li], leaf_addrs[li])
+                                   for li in idx))
+                index_addrs = list(range(reserve_cursor, reserve_cursor + nindex))
+                reserve_cursor += nindex
+                allocated += nindex
+                for ii in range(nindex):
+                    meta[index_addrs[ii]] = bytearray(index_blocks[ii])
+                i_block = _pack_extent_header(nindex, 4, 2) + b"".join(
+                    _pack_index(index_first[ii], index_addrs[ii])
+                    for ii in range(nindex))
+
+            for li in range(leaves):
+                meta[leaf_addrs[li]] = bytearray(leaf_blocks[li])
+            return i_block, allocated
 
         # Reserved inodes 1..10 live in group 0; files start at inode 11.
         for ino in range(1, _RESERVED_INODES + 1):
@@ -527,7 +681,7 @@ class SyntheticExt4:
         for g in range(groups):
             inode_bitmaps[g][ipg // 8:] = b"\xff" * (BLOCK_SIZE - ipg // 8)
 
-        # Inode tables: root (inode 2) and the file inodes (zero-length).
+        # Inode tables: root (inode 2) and the file inodes.
         def write_inode(ino, raw):
             g = (ino - 1) // ipg
             idx = (ino - 1) % ipg
@@ -545,15 +699,31 @@ class SyntheticExt4:
             data_blocks = _ceil_div(source.size, BLOCK_SIZE)
             if data_blocks == 0:
                 extents = _pack_extent_header(0, 4, 0)
+                tree_blocks = 0
             else:
-                extents = (
-                    _pack_extent_header(1, 4, 0)
-                    + _pack_extent(0, data_blocks, 0, first_block_by_index[i])
-                )
+                extent_list = []
+                logical = 0
+                for phys, length in file_runs[i]:
+                    L = length
+                    p = phys
+                    while L > BLOCKS_PER_GROUP:
+                        extent_list.append((logical, BLOCKS_PER_GROUP, 0, p))
+                        logical += BLOCKS_PER_GROUP
+                        p += BLOCKS_PER_GROUP
+                        L -= BLOCKS_PER_GROUP
+                    if L:
+                        extent_list.append((logical, L, 0, p))
+                        logical += L
+                extents, tree_blocks = build_tree(extent_list)
             write_inode(11 + i, _pack_inode(
                 mode=0o100000 | source.mode, size=source.size, links=1,
-                blocks=data_blocks * 8, times=source.mtime, extents=extents,
+                blocks=(data_blocks + tree_blocks) * 8, times=source.mtime,
+                extents=extents,
             ))
+
+        # Return any reserve the extent trees did not need.
+        if reserve_cursor < reserve_start + reserve:
+            clear_range(reserve_cursor, reserve_start + reserve - reserve_cursor)
 
         self._build_root_dir(meta, root_block)
 
