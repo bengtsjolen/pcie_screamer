@@ -680,6 +680,167 @@ class StopTests(unittest.TestCase):
             server.stop()
 
 
+class DiskServerSyntheticTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.a = os.path.join(self.root, "alpha.bin")
+        self.b = os.path.join(self.root, "beta.bin")
+        with open(self.a, "wb") as f:
+            f.write(b"a" * 5000)
+        with open(self.b, "wb") as f:
+            f.write(b"b" * 7000)
+        self.listing = os.path.join(self.root, "files.txt")
+        with open(self.listing, "w", encoding="utf-8") as f:
+            f.write(f"# installer set\n\n{self.b}\n")
+
+    def _started(self, **kwargs):
+        dev = _QuietDevice()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            server = DiskServer(**kwargs)
+            server.start()
+        return server, dev
+
+    def test_files_build_a_synthetic_image_and_stop_closes_it(self):
+        with mock.patch("nvme_ft601_server.open_image") as open_image:
+            server, dev = self._started(files=[self.a, self.b])
+            image = server._image
+            try:
+                self.assertTrue(server.running)
+                self.assertEqual(image.kind, "synthetic")
+                self.assertEqual(image.file_count, 2)
+                self.assertEqual(image.data_bytes, 12000)
+                self.assertTrue(all(s.fd is not None for s in image._sources))
+            finally:
+                server.stop()
+        open_image.assert_not_called()
+        self.assertFalse(server.running)
+        self.assertTrue(dev.closed)
+        self.assertIsNone(server.error)
+        self.assertTrue(all(s.fd is None for s in image._sources))
+
+    def test_single_path_is_accepted(self):
+        server, dev = self._started(files=self.a)
+        try:
+            self.assertEqual(server._image.file_count, 1)
+            self.assertEqual(server._image.data_bytes, 5000)
+        finally:
+            server.stop()
+        self.assertTrue(dev.closed)
+
+    def test_files_from_combines_with_files_in_order(self):
+        server, dev = self._started(files=[self.a], files_from=self.listing)
+        try:
+            names = [s.name for s in server._image._sources]
+            self.assertEqual(names, ["alpha.bin", "beta.bin"])
+        finally:
+            server.stop()
+        self.assertTrue(dev.closed)
+
+    def test_size_and_label_are_passed_through(self):
+        for size, expected in (("8M", 8 << 20), (4 << 20, 4 << 20)):
+            with self.subTest(size=size):
+                server, dev = self._started(
+                    files=[self.a], size=size, label="INSTALLER")
+                try:
+                    self.assertEqual(len(server._image), expected)
+                    self.assertEqual(server._image._label, "INSTALLER")
+                finally:
+                    server.stop()
+                self.assertTrue(dev.closed)
+
+    def test_invalid_configuration_is_rejected(self):
+        cases = [
+            ({}, "image or files is required"),
+            ({"image": "disk.img", "files": [self.a]}, "mutually exclusive"),
+            ({"image": "disk.img", "files_from": self.listing}, "mutually exclusive"),
+            ({"image": "disk.img", "load": True, "files": [self.a]},
+             "load cannot be used with files"),
+            ({"image": "disk.img", "files_from": self.listing, "load": True},
+             "load cannot be used with files"),
+            ({"image": "disk.img", "size": "8M"}, "size requires"),
+            ({"image": "disk.img", "label": "X"}, "label requires"),
+            ({"image": "disk.img", "label": ""}, "label requires"),
+            ({"files": 123}, "files must be"),
+            ({"files": [123]}, "invalid file path"),
+            ({"files_from": 123}, "files_from must be"),
+            ({"files": [self.a], "size": True}, "size must be"),
+            ({"files": [self.a], "size": object()}, "size must be"),
+            ({"files": [self.a], "size": 0}, "size must be positive"),
+            ({"files": [self.a], "label": 123}, "label must be"),
+        ]
+        for kwargs, message in cases:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, message):
+                    DiskServer(**kwargs)
+        with self.assertRaises(ValueError):
+            DiskServer(files=[self.a], size="0")
+
+    def test_missing_source_fails_before_device_and_can_retry(self):
+        missing = os.path.join(self.root, "late.bin")
+        dev = _QuietDevice()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev) as open_ft601, \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            server = DiskServer(files=[missing])
+            with self.assertRaises(OSError):
+                server.start()
+            open_ft601.assert_not_called()
+            self.assertFalse(server.running)
+            self.assertIsNone(server._image)
+            with open(missing, "wb") as f:
+                f.write(b"late")
+            server.start()
+            try:
+                self.assertEqual(server._image.file_count, 1)
+            finally:
+                server.stop()
+        self.assertTrue(dev.closed)
+
+    def test_missing_files_from_fails_before_device(self):
+        missing = os.path.join(self.root, "missing.txt")
+        with mock.patch("nvme_ft601_server.open_ft601") as open_ft601:
+            server = DiskServer(files=[self.a], files_from=missing)
+            with self.assertRaises(OSError):
+                server.start()
+        open_ft601.assert_not_called()
+        self.assertFalse(server.running)
+        self.assertIsNone(server._image)
+
+    def test_start_failure_closes_the_synthetic_image(self):
+        with mock.patch("nvme_ft601_server.TunnelHub",
+                        side_effect=OSError("port busy")), \
+                mock.patch("nvme_ft601_server.open_ft601") as open_ft601, \
+                mock.patch.object(SyntheticExt4, "close",
+                                  autospec=True,
+                                  wraps=SyntheticExt4.close) as close:
+            server = DiskServer(files=[self.a], relay=28475)
+            with self.assertRaises(OSError):
+                server.start()
+        open_ft601.assert_not_called()
+        self.assertIsNone(server._image)
+        self.assertIsNone(server._tunnel)
+        self.assertFalse(server.running)
+        close.assert_called_once()
+
+    def test_stop_handles_loaded_bytes_image(self):
+        dev = _QuietDevice()
+        with mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
+                mock.patch("nvme_ft601_server.load_image",
+                           return_value=b"x" * 4096), \
+                mock.patch("nvme_ft601_server._offer_hello", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            server = DiskServer("disk.img", load=True)
+            server.start()
+            server.stop()
+        self.assertFalse(server.running)
+        self.assertTrue(dev.closed)
+        self.assertIsNone(server.error)
+
+
 def _wire_reload():
     return swap_words(pack_reload())
 

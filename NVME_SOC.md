@@ -336,6 +336,27 @@ the disk remains read-only (writes are rejected, as for the other modes).
 and `#` comments are skipped. `--size BYTES` (e.g. `8M`) fixes the volume
 size instead of sizing it to fit, and `--label` sets the ext4 volume label.
 
+The same synthetic mode is available from Python via `DiskServer`; the
+positional image is optional when files are given:
+
+```python
+# with software/ on PYTHONPATH
+from nvme_ft601_server import DiskServer
+
+server = DiskServer(
+    files=["installer.zip", "variant0.img", "variant1.img"],
+    label="INSTALLER",
+)
+server.start()
+# ... run NVMe traffic ...
+server.stop()
+```
+
+`files` accepts one path or an iterable of paths; `files_from` reads the
+same line-based list file; `size` accepts a byte count or a string like
+`"8M"`; `label` sets the volume label. `DiskServer("disk.img", ...)` and
+`DiskServer("disk.img", load=True)` keep their existing behavior.
+
 DATA payload bytes are copied from the file as they are. The FT601 link
 byte-swaps every word, and `DiskReadDMA` swaps each payload word back, so
 the drive serves the file's own bytes. Header words are still byte-swapped

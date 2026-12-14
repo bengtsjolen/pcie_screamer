@@ -101,6 +101,13 @@ Another program can claim and release the same chip::
     server = DiskServer("disk.img", relay=28475)
     server.start()
     server.stop()
+
+Or serve a synthetic ext4 volume built from files, with no image file::
+
+    server = DiskServer(files=["installer.zip", "variant0.img"],
+                        label="INSTALLER", relay=28475)
+    server.start()
+    server.stop()
 """
 
 import atexit
@@ -2920,6 +2927,13 @@ def _stop_live_servers():
 atexit.register(_stop_live_servers)
 
 
+def _close_image(image):
+    """Close an image object, if it owns a descriptor (bytes have no close)."""
+    close = getattr(image, "close", None)
+    if close is not None:
+        close()
+
+
 class DiskServer:
     """Disk server on a background thread.
 
@@ -2932,9 +2946,64 @@ class DiskServer:
     not a daemon: if it is not joined, the process stays up with no window.
     """
 
-    def __init__(self, image, *, load=False, lib="libftd3xx.so",
+    def __init__(self, image=None, *, files=None, files_from=None,
+                 size=None, label=None, load=False, lib="libftd3xx.so",
                  tunnel=None, udp6=None, udp8=None, udpraw=None, relay=None):
+        has_files = files is not None or files_from is not None
+        if load and has_files:
+            raise ValueError("load cannot be used with files")
+        if image is not None and has_files:
+            raise ValueError("image and files are mutually exclusive")
+        if not has_files:
+            if size is not None:
+                raise ValueError("size requires files or files_from")
+            if label is not None:
+                raise ValueError("label requires files or files_from")
+            if image is None:
+                raise ValueError("image or files is required")
+
+        if files is None:
+            file_paths = None
+        elif isinstance(files, (str, bytes, os.PathLike)):
+            file_paths = [os.fsdecode(os.fspath(files))]
+        else:
+            try:
+                items = list(files)
+            except TypeError:
+                raise ValueError("files must be a path or iterable of paths")
+            file_paths = []
+            for item in items:
+                if not isinstance(item, (str, bytes, os.PathLike)):
+                    raise ValueError(f"invalid file path: {item!r}")
+                file_paths.append(os.fsdecode(os.fspath(item)))
+
+        if files_from is None:
+            list_path = None
+        elif isinstance(files_from, (str, bytes, os.PathLike)):
+            list_path = os.fsdecode(os.fspath(files_from))
+        else:
+            raise ValueError("files_from must be a path")
+
+        if size is None:
+            size_bytes = None
+        elif isinstance(size, bool) or not isinstance(size, (int, str)):
+            raise ValueError(
+                "size must be an integer byte count or a string like 8M")
+        elif isinstance(size, int):
+            if size <= 0:
+                raise ValueError("size must be positive")
+            size_bytes = size
+        else:
+            size_bytes = parse_size(size)
+
+        if label is not None and not isinstance(label, str):
+            raise ValueError("label must be a string")
+
         self._image_path = image
+        self._files = file_paths
+        self._files_from = list_path
+        self._size = size_bytes
+        self._label = label
         self._load = load
         self._lib = lib
         self._tunnel_addr = tunnel
@@ -2968,18 +3037,41 @@ class DiskServer:
             self._reload.clear()
             self._reload_armed = False
             self.error = None
-            self._image = load_image(self._image_path) if self._load else open_image(self._image_path)
-            self._tunnel = None
-            if (self._tunnel_addr or self._udp6 or self._udp8 or self._udpraw
-                    or self._relay):
-                self._tunnel = TunnelHub(
-                    self._tunnel_addr, self._udp6, self._udp8, self._udpraw,
-                    self._relay)
-            self._thread = threading.Thread(
+            image = None
+            tunnel = None
+            try:
+                if self._files is not None or self._files_from is not None:
+                    paths = list(self._files or [])
+                    if self._files_from is not None:
+                        paths += _read_files_from(self._files_from)
+                    image = SyntheticExt4(
+                        paths, size=self._size, label=self._label or "")
+                else:
+                    image = (load_image(self._image_path) if self._load
+                             else open_image(self._image_path))
+                if (self._tunnel_addr or self._udp6 or self._udp8
+                        or self._udpraw or self._relay):
+                    tunnel = TunnelHub(
+                        self._tunnel_addr, self._udp6, self._udp8,
+                        self._udpraw, self._relay)
+            except BaseException:
+                _close_image(image)
+                if tunnel is not None:
+                    tunnel.close()
+                raise
+            self._tunnel = tunnel
+            self._image = image
+            thread = threading.Thread(
                 target=self._run, name="nvme-ft601", daemon=False)
-            _LIVE_SERVERS.add(self)
-            self._thread.start()
-            thread = self._thread
+            self._thread = thread
+            try:
+                _LIVE_SERVERS.add(self)
+                thread.start()
+            except BaseException:
+                _LIVE_SERVERS.discard(self)
+                self._thread = None
+                self._release()
+                raise
             ready = self._ready
         deadline = time.monotonic() + timeout
         while not ready.wait(0.05):
@@ -3112,8 +3204,7 @@ class DiskServer:
         image, self._image = self._image, None
         if tunnel is not None:
             tunnel.close()
-        if image is not None:
-            image.close()
+        _close_image(image)
 
 
 def _size_arg(text):

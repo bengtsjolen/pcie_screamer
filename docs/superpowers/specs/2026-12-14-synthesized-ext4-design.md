@@ -65,9 +65,9 @@ in the FPGA protocol or the server.
   the ext4 `large_file` limits.
 - No change to `make_ext4_image.py`; it remains the tool for producing a
   real image when one is wanted.
-- Synthetic mode is CLI-only. `DiskServer` keeps taking an image path; the
-  external GUI/library API is unchanged. (The CLI is the supported path for
-  this installer use case.)
+- Synthetic mode is available from the CLI and from `DiskServer`
+  (`DiskServer(files=[...], files_from=..., size=..., label=...)`); the image
+  path stays optional and existing image/`--load` behavior is unchanged.
 
 ## Anti-goals (must not happen)
 
@@ -288,6 +288,9 @@ opened.
 - **`test/test_nvme_ft601_proto.py`**: add cases that `pack_replies` and the
   HELLO block count work with a synthetic image, and that existing
   image/`--load` behavior and `DiskServer` tests are unchanged.
+  Follow-up (2026-12-14): `DiskServer` also accepts the synthetic `files`,
+  `files_from`, `size`, and `label` options; image/`--load` behavior remains
+  unchanged.
 - **Hardware acceptance (operator step, not an implementer task)**: start the
   server in synthetic mode for the real installer set, confirm the Android
   host mounts it read-only as ext4 and can read the 35 GB zip (checksum), and

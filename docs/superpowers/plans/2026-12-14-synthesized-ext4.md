@@ -19,7 +19,9 @@
 - Flat root only: regular files, basenames, no subdirs/symlinks/special files. Names 1–255 UTF-8 bytes, no `/` or NUL; duplicates and `lost+found` rejected. The root directory is exactly one 4096-byte block; reject a list whose entries do not fit. uid/gid 0, mode from source (`S_IMODE`), regular-file bit set.
 - Deterministic: UUID from (name, size, order); inode times from source mtime; `s_mtime`/`s_wtime`/`s_lastcheck` = max source mtime. Two builds of the same unchanged list are byte-identical.
 - Existing modes stay compatible: a positional image still maps (or `--load`s); the mapped `serving` line stays `..., mapped`; `DiskImage` gains `kind = "mapped"`. Do not change `software/make_ext4_image.py` or the gateware.
-- Synthetic mode is CLI-only; `DiskServer` keeps taking an image path.
+- Synthetic mode is available from the CLI and from `DiskServer`
+  (`DiskServer(files=[...], files_from=..., size=..., label=...)`); the image
+  path stays optional and existing image/`--load` behavior is unchanged.
 - Source files are assumed stable while serving. A short `pread` or truncated source is zero-filled; do not raise.
 - The working tree has unrelated untracked files. **Commit steps are file-scoped** (`git add <task files>` only).
 - Test commands: `venv/bin/python test/test_synthetic_ext4.py`, `venv/bin/python test/test_nvme_ft601_proto.py`, `venv/bin/python test/test_disk_image.py`.
@@ -871,7 +873,9 @@ Expected: FAIL — no `kind`, no `read_into` branch, banner says `resident`.
    print(f"serving {nblocks} blocks ({len(image)} bytes, {where}{note})", flush=True)
    ```
 4. `main` finally: replace `if isinstance(image, DiskImage): image.close()` with a `close = getattr(image, "close", None)` check.
-5. Do not change `DiskServer` (it remains image-path-only).
+5. Keep `DiskServer` image behavior unchanged; follow-up (2026-12-14): add
+   the synthetic `files`, `files_from`, `size`, and `label` options to
+   `DiskServer` as well.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
