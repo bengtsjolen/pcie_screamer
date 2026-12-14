@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import struct
+from bisect import bisect_right
 
 BLOCK_SIZE = 4096
 BLOCKS_PER_GROUP = 32768
@@ -107,7 +108,11 @@ def _choose_ipg(groups, file_count):
 
 
 def _metadata_blocks(blocks, file_sizes):
-    """Count the metadata blocks a volume of ``blocks`` blocks needs."""
+    """Count the metadata blocks a volume of ``blocks`` blocks needs.
+
+    ``file_sizes`` is unused here: depth-0 extents need no leaf/index blocks,
+    so only Task 4 (multi-group, depth-1/2 trees) consumes it.
+    """
     groups = _groups_for(blocks)
     file_count = len(file_sizes)
     ipg = _choose_ipg(groups, file_count)
@@ -118,16 +123,6 @@ def _metadata_blocks(blocks, file_sizes):
     total += (groups - 1) * (2 + itable_blocks)         # other groups
     total += (_sparse_super_count(groups) - 1) * (1 + gdt_blocks)  # backups
     total += 1                                          # root directory
-
-    for size in file_sizes:
-        file_blocks = _ceil_div(size, BLOCK_SIZE)
-        if file_blocks == 0:
-            extents = 0
-        else:
-            extents = _ceil_div(file_blocks, BLOCKS_PER_GROUP) + groups
-        leaves = _ceil_div(extents, _EXTENTS_PER_BLOCK)
-        index_blocks = _ceil_div(leaves, _EXTENTS_PER_BLOCK)
-        total += leaves + index_blocks
     return total
 
 
@@ -304,6 +299,7 @@ class SyntheticExt4:
         self._max_mtime = 0
         self._meta = {}
         self._runs = []
+        self._run_starts = ()
 
         _validate_label(label)
         self._label = label
@@ -418,8 +414,9 @@ class SyntheticExt4:
 
     def _build_metadata(self):
         """Build every metadata block: superblock, GDT, bitmaps, inode tables,
-        and the root directory. File inodes are zero-length placeholders until
-        Task 3 places their data. No source contents are read here.
+        and the root directory. File data is placed in group 0 and described by
+        depth-0 extents; the file bytes are served from the source files on
+        read, so no source contents are read here.
         """
         blocks = self._blocks
         groups = self._groups
@@ -488,6 +485,33 @@ class SyntheticExt4:
         for bit in range(blocks - final_g * BLOCKS_PER_GROUP, BLOCKS_PER_GROUP):
             block_bitmaps[final_g][bit // 8] |= 1 << (bit % 8)
 
+        # Group 0's free block ranges after the metadata and root blocks.
+        # Task 4 generalizes this to every group; here data must fit group 0.
+        group0_end = BLOCKS_PER_GROUP if groups > 1 else blocks
+        free_ranges = [(root_block + 1, group0_end)]
+
+        # Place each file's data contiguously in group 0 (one run per file).
+        runs = []
+        first_block_by_index = {}
+        cursor = free_ranges[0][0]
+        range_end = free_ranges[0][1]
+        for i, source in enumerate(self._sources):
+            data_blocks = _ceil_div(source.size, BLOCK_SIZE)
+            if data_blocks == 0:
+                continue
+            if range_end - cursor < data_blocks:
+                raise ValueError(
+                    "data does not fit group 0; multi-group placement lands in Task 4")
+            first = cursor
+            last = cursor + data_blocks
+            for b in range(first, last):
+                mark_block(b)
+            runs.append((first, last, i, 0))
+            first_block_by_index[i] = first
+            cursor = last
+        self._runs = runs
+        self._run_starts = tuple(r[0] for r in runs)
+
         # Reserved inodes 1..10 live in group 0; files start at inode 11.
         for ino in range(1, _RESERVED_INODES + 1):
             inode_bitmaps[0][(ino - 1) // 8] |= 1 << ((ino - 1) % 8)
@@ -518,10 +542,17 @@ class SyntheticExt4:
             + _pack_extent(0, 1, 0, root_block),
         ))
         for i, source in enumerate(self._sources):
+            data_blocks = _ceil_div(source.size, BLOCK_SIZE)
+            if data_blocks == 0:
+                extents = _pack_extent_header(0, 4, 0)
+            else:
+                extents = (
+                    _pack_extent_header(1, 4, 0)
+                    + _pack_extent(0, data_blocks, 0, first_block_by_index[i])
+                )
             write_inode(11 + i, _pack_inode(
-                mode=0o100000 | source.mode, size=0, links=1, blocks=0,
-                times=source.mtime,
-                extents=_pack_extent_header(0, 4, 0),
+                mode=0o100000 | source.mode, size=source.size, links=1,
+                blocks=data_blocks * 8, times=source.mtime, extents=extents,
             ))
 
         self._build_root_dir(meta, root_block)
@@ -581,14 +612,39 @@ class SyntheticExt4:
         pos = start
         end = start + nbytes
         out_pos = n
+        meta = self._meta
         while pos < end:
             block = pos // BLOCK_SIZE
             block_off = pos % BLOCK_SIZE
-            data = self._meta.get(block, _ZERO_BLOCK)
+            data = meta.get(block)
+            if data is None:
+                data = self._data_block(block)
             take = min(BLOCK_SIZE - block_off, end - pos)
             out[out_pos:out_pos + take] = data[block_off:block_off + take]
             pos += take
             out_pos += take
+
+    def _data_block(self, block):
+        """The 4096 bytes of a non-metadata block: from a data run, else zeros."""
+        runs = self._runs
+        starts = self._run_starts
+        if not runs:
+            return _ZERO_BLOCK
+        i = bisect_right(starts, block) - 1
+        if i < 0:
+            return _ZERO_BLOCK
+        first, end_block, src_index, src_block_off = runs[i]
+        if block >= end_block:
+            return _ZERO_BLOCK
+        source = self._sources[src_index]
+        byte_off = (src_block_off + (block - first)) * BLOCK_SIZE
+        remaining = source.size - byte_off
+        if remaining <= 0:
+            return _ZERO_BLOCK
+        data = os.pread(source.fd, min(BLOCK_SIZE, remaining), byte_off)
+        if len(data) < BLOCK_SIZE:
+            data = data + bytes(BLOCK_SIZE - len(data))
+        return data
 
     def __getitem__(self, s):
         """Read bytes by integer index or ``step == 1`` slice, like ``bytes``."""

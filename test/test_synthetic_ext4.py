@@ -224,5 +224,95 @@ class TestSyntheticMetadata(_SyntheticTest):
             img[len(img)]
 
 
+class TestSyntheticData(_SyntheticTest):
+    def test_e2fsck_and_debugfs_read_content(self):
+        a = self._file("hello.txt", b"hello synthesized ext4\n")
+        b = self._file("run.sh", b"#!/bin/sh\necho hi\n")
+        os.chmod(b, 0o755)
+        img = SyntheticExt4([a, b])
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        subprocess.run([E2FSCK, "-fn", self.img_path], check=True)
+        self.assertEqual(_debugfs(self.img_path, "cat hello.txt"),
+                         b"hello synthesized ext4\n")
+        out = _debugfs(self.img_path, "ls -l /").decode()
+        self.assertIn("100755", out)
+
+    def test_short_final_block_is_zero_padded(self):
+        data = bytes(range(256)) * 19 + b"tail"   # 4868 bytes, not a block
+        p = self._file("short.bin", data)
+        img = SyntheticExt4([p])
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        blocks = [int(x) for x in _debugfs(self.img_path, "blocks short.bin").split()]
+        block = img[blocks[-1] * 4096:(blocks[-1] + 1) * 4096]
+        self.assertEqual(block[:len(data) % 4096], data[-(len(data) % 4096):])
+        self.assertEqual(block[len(data) % 4096:], bytes(4096 - len(data) % 4096))
+
+    def test_unaligned_reads_across_blocks(self):
+        data = bytes((i * 7) & 0xFF for i in range(9000))
+        p = self._file("x.bin", data)
+        img = SyntheticExt4([p])
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        first = int(_debugfs(self.img_path, "blocks x.bin").split()[0])
+        base = first * 4096
+        self.assertEqual(img[base + 1:base + 5001], data[1:5001])
+        self.assertEqual(img[base + 4090:base + 4106], data[4090:4106])
+        buf = bytearray(100)
+        img.read_into(buf, 0, base + 10, 100)
+        self.assertEqual(bytes(buf), data[10:110])
+
+    def test_source_truncated_after_build_reads_zero(self):
+        p = self._file("gone.bin", b"x" * 8192)
+        img = SyntheticExt4([p])
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        block = int(_debugfs(self.img_path, "blocks gone.bin").split()[0])
+        os.truncate(p, 0)
+        self.assertEqual(img[block * 4096:(block + 1) * 4096], bytes(4096))
+
+    def test_zero_length_file(self):
+        p = self._file("empty", b"")
+        img = SyntheticExt4([p])
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        subprocess.run([E2FSCK, "-fn", self.img_path], check=True)
+
+    def test_read_only_loop_mount(self):
+        if os.geteuid() != 0:
+            self.skipTest("loop mount requires root")
+        p = self._file("hello.txt", b"hello from a loop mount\n")
+        img = SyntheticExt4([p])
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        mnt = self.root / "mnt"
+        mnt.mkdir()
+        try:
+            subprocess.run(["mount", "-o", "loop,ro", self.img_path, str(mnt)],
+                           check=True)
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            self.skipTest("loop mount unavailable")
+        self.addCleanup(lambda: subprocess.run(["umount", str(mnt)], check=False))
+        self.assertEqual((mnt / "hello.txt").read_bytes(),
+                         b"hello from a loop mount\n")
+
+    def test_255_byte_name_round_trips(self):
+        name = "n" * 255
+        p = self._file(name, b"long name")
+        img = SyntheticExt4([p])
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        subprocess.run([E2FSCK, "-fn", self.img_path], check=True)
+        self.assertIn(name, _debugfs(self.img_path, "ls /").decode())
+
+    def test_two_builds_are_byte_identical(self):
+        p = self._file("same.bin", b"same" * 1000)
+        a = SyntheticExt4([p]); b = SyntheticExt4([p])
+        self.addCleanup(a.close); self.addCleanup(b.close)
+        self.assertEqual(bytes(a[:]), bytes(b[:]))
+        self.assertEqual(len(a), len(b))
+
+
 if __name__ == "__main__":
     unittest.main()
