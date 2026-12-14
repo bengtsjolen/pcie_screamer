@@ -34,6 +34,13 @@ _DESC_SIZE = 32
 # extents fit in a 4 KiB block. An index node holds 340 such pointers.
 _EXTENTS_PER_BLOCK = 340
 
+# A zeroed 4 KiB block serves every free (unallocated) block of the volume.
+_ZERO_BLOCK = bytes(BLOCK_SIZE)
+
+# Extent tree magic, and the ext4 feature bit values this builder emits.
+_EXT_MAGIC = 0xF30A
+_EXTENTS_FL = 0x80000
+
 
 def parse_size(text):
     """Parse a byte count with an optional binary suffix (K/M/G/T)."""
@@ -230,6 +237,55 @@ def _root_dir_entries(files):
     return total
 
 
+def _is_sparse_super_group(group):
+    """Groups that carry a backup superblock: 0, 1, powers of 3, 5, or 7."""
+    return group in (0, 1) or _is_power_of(group, 3) or _is_power_of(group, 5) \
+        or _is_power_of(group, 7)
+
+
+def _pack_extent_header(entries, max_entries, depth):
+    """The 12-byte extent header stored in ``i_block`` or a leaf/index block."""
+    return struct.pack("<HHHHI", _EXT_MAGIC, entries, max_entries, depth, 0)
+
+
+def _pack_extent(logical, length, start_hi, start_lo):
+    """One 12-byte depth-0 extent record."""
+    return struct.pack("<IHHI", logical, length, start_hi, start_lo)
+
+
+def _pack_desc(bb, ib, itable, free_blocks, free_inodes, used_dirs):
+    """One 32-byte group descriptor (no 64-bit feature, so no hi fields)."""
+    return struct.pack(
+        "<IIIHHHHIHHHH",
+        bb, ib, itable,               # bitmap/table block pointers
+        free_blocks, free_inodes, used_dirs,
+        0,                            # bg_flags
+        0,                            # bg_exclude_bitmap_lo
+        0,                            # bg_block_bitmap_csum_lo
+        0,                            # bg_inode_bitmap_csum_lo
+        0,                            # bg_itable_unused_lo
+        0,                            # bg_checksum
+    )
+
+
+def _pack_inode(mode, size, links, blocks, times, extents):
+    """One 256-byte inode; ``extents`` fills the leading bytes of ``i_block``."""
+    raw = bytearray(256)
+    struct.pack_into("<H", raw, 0x00, mode)              # i_mode
+    # i_uid (0x02) and i_gid (0x18) stay 0.
+    struct.pack_into("<I", raw, 0x04, size & 0xFFFFFFFF)  # i_size_lo
+    struct.pack_into("<I", raw, 0x08, times)              # i_atime
+    struct.pack_into("<I", raw, 0x0C, times)              # i_ctime
+    struct.pack_into("<I", raw, 0x10, times)              # i_mtime
+    struct.pack_into("<H", raw, 0x1A, links)              # i_links_count
+    struct.pack_into("<I", raw, 0x1C, blocks & 0xFFFFFFFF)  # i_blocks_lo
+    struct.pack_into("<I", raw, 0x20, _EXTENTS_FL)        # i_flags
+    raw[0x28:0x28 + len(extents)] = extents               # i_block[15]
+    struct.pack_into("<I", raw, 0x6C, (size >> 32) & 0xFFFFFFFF)  # i_size_high
+    struct.pack_into("<H", raw, 0x80, 32)                 # i_extra_isize
+    return bytes(raw)
+
+
 class SyntheticExt4:
     """A synthetic, read-only ext4 volume over a list of source files."""
 
@@ -290,12 +346,269 @@ class SyntheticExt4:
             self._sources = sources
             self._uuid = uuid
             self._max_mtime = max((s.mtime for s in sources), default=0)
+            self._build_metadata()
         except BaseException:
             _close_all(sources)
             raise
 
     def __len__(self):
         return self._blocks * BLOCK_SIZE
+
+    def _pack_superblock(self, free_blocks, free_inodes, block_group_nr):
+        """The 1024-byte ext4 superblock body (placed at offset 1024 or 0)."""
+        sb = bytearray(1024)
+
+        def u16(off, value):
+            struct.pack_into("<H", sb, off, value)
+
+        def u32(off, value):
+            struct.pack_into("<I", sb, off, value)
+
+        u32(0x00, self._groups * self._ipg)       # s_inodes_count
+        u32(0x04, self._blocks)                   # s_blocks_count_lo
+        # s_r_blocks_count_lo (0x08) = 0.
+        u32(0x0C, free_blocks)                    # s_free_blocks_count_lo
+        u32(0x10, free_inodes)                    # s_free_inodes_count
+        # s_first_data_block (0x14) = 0.
+        u32(0x18, 2)                              # s_log_block_size
+        u32(0x1C, 2)                              # s_log_cluster_size
+        u32(0x20, BLOCKS_PER_GROUP)               # s_blocks_per_group
+        u32(0x24, BLOCKS_PER_GROUP)               # s_clusters_per_group
+        u32(0x28, self._ipg)                      # s_inodes_per_group
+        u32(0x2C, self._max_mtime)                # s_mtime
+        u32(0x30, self._max_mtime)                # s_wtime
+        # s_mnt_count (0x34) = 0.
+        u16(0x36, 0xFFFF)                         # s_max_mnt_count
+        u16(0x38, 0xEF53)                         # s_magic
+        u16(0x3A, 1)                              # s_state (clean)
+        u16(0x3C, 1)                              # s_errors (continue)
+        u32(0x40, self._max_mtime)                # s_lastcheck
+        u32(0x4C, 1)                              # s_rev_level
+        u32(0x54, 11)                             # s_first_ino
+        u16(0x58, 256)                            # s_inode_size
+        u16(0x5A, block_group_nr)                 # s_block_group_nr
+        # s_feature_compat (0x5C) = 0.
+        u32(0x60, 0x42)                           # FILETYPE | EXTENTS
+        u32(0x64, 0x43)                           # SPARSE_SUPER|LARGE_FILE|EXTRA_ISIZE
+        sb[0x68:0x68 + 16] = self._uuid           # s_uuid
+        label = self._label.encode("utf-8")
+        sb[0x78:0x78 + len(label)] = label        # s_volume_name
+        u16(0x15C, 32)                            # s_min_extra_isize
+        u16(0x15E, 32)                            # s_want_extra_isize
+        return bytes(sb)
+
+    def _build_root_dir(self, meta, root_block):
+        """One 4096-byte root directory: ``.``, ``..``, then a file per source."""
+        names = [s.name.encode("utf-8") for s in self._sources]
+        buf = bytearray(BLOCK_SIZE)
+        items = [(2, b".", 2), (2, b"..", 2)]
+        items += [(11 + i, names[i], 1) for i in range(len(names))]
+        last = len(items) - 1
+        pos = 0
+        for idx, (ino, name, file_type) in enumerate(items):
+            name_len = len(name)
+            if idx == last:
+                rec_len = BLOCK_SIZE - pos   # stretch to the block end
+            else:
+                rec_len = (8 + name_len + 3) & ~3
+            struct.pack_into("<IHBB", buf, pos, ino, rec_len, name_len, file_type)
+            buf[pos + 8:pos + 8 + name_len] = name
+            pos += rec_len
+        meta[root_block] = bytes(buf)
+
+    def _build_metadata(self):
+        """Build every metadata block: superblock, GDT, bitmaps, inode tables,
+        and the root directory. File inodes are zero-length placeholders until
+        Task 3 places their data. No source contents are read here.
+        """
+        blocks = self._blocks
+        groups = self._groups
+        ipg = self._ipg
+        gdt_blocks = self._gdt_blocks
+        itable_blocks = ipg // _INODES_PER_BLOCK
+
+        # Per-group metadata block locations.
+        layouts = []
+        for g in range(groups):
+            base = g * BLOCKS_PER_GROUP
+            if g == 0:
+                sb_block, gdt_start = 0, 1
+                bb = 1 + gdt_blocks
+                ib = bb + 1
+                itable = ib + 1
+            elif _is_sparse_super_group(g):
+                sb_block, gdt_start = base, base + 1
+                bb = base + 1 + gdt_blocks
+                ib = bb + 1
+                itable = ib + 1
+            else:
+                sb_block = gdt_start = None
+                bb = base
+                ib = base + 1
+                itable = ib + 1
+            layouts.append({"sb_block": sb_block, "gdt_start": gdt_start,
+                            "bb": bb, "ib": ib, "itable": itable})
+
+        # The root directory occupies the first block after group 0's metadata.
+        root_block = layouts[0]["itable"] + itable_blocks
+
+        # Allocate every metadata block as a zeroed bytearray.
+        meta = {}
+        for g in range(groups):
+            L = layouts[g]
+            if L["sb_block"] is not None:
+                meta[L["sb_block"]] = bytearray(BLOCK_SIZE)
+            if L["gdt_start"] is not None:
+                for i in range(gdt_blocks):
+                    meta[L["gdt_start"] + i] = bytearray(BLOCK_SIZE)
+            meta[L["bb"]] = bytearray(BLOCK_SIZE)
+            meta[L["ib"]] = bytearray(BLOCK_SIZE)
+            for i in range(itable_blocks):
+                meta[L["itable"] + i] = bytearray(BLOCK_SIZE)
+        meta[root_block] = bytearray(BLOCK_SIZE)
+
+        # Block and inode bitmaps. Metadata/root blocks and reserved/file
+        # inodes are used; padding bits (inode bits past ipg, and the final
+        # group's block bits past the volume end) are set so e2fsck never sees
+        # a free bit pointing at a non-existent inode or block.
+        block_bitmaps = [bytearray(BLOCK_SIZE) for _ in range(groups)]
+        inode_bitmaps = [bytearray(BLOCK_SIZE) for _ in range(groups)]
+        used_blocks = [0] * groups
+        used_inodes = [_RESERVED_INODES] + [0] * (groups - 1)
+
+        def mark_block(block):
+            g = block // BLOCKS_PER_GROUP
+            bit = block - g * BLOCKS_PER_GROUP
+            block_bitmaps[g][bit // 8] |= 1 << (bit % 8)
+            used_blocks[g] += 1
+
+        for block in meta:
+            mark_block(block)
+        final_g = groups - 1
+        for bit in range(blocks - final_g * BLOCKS_PER_GROUP, BLOCKS_PER_GROUP):
+            block_bitmaps[final_g][bit // 8] |= 1 << (bit % 8)
+
+        # Reserved inodes 1..10 live in group 0; files start at inode 11.
+        for ino in range(1, _RESERVED_INODES + 1):
+            inode_bitmaps[0][(ino - 1) // 8] |= 1 << ((ino - 1) % 8)
+        for i in range(self.file_count):
+            ino = 11 + i
+            g = (ino - 1) // ipg
+            idx = (ino - 1) % ipg
+            inode_bitmaps[g][idx // 8] |= 1 << (idx % 8)
+            used_inodes[g] += 1
+
+        # Inode bits past ipg are padding (no real inode behind them); set
+        # them. ipg is a power of two, so the boundary is a whole byte.
+        for g in range(groups):
+            inode_bitmaps[g][ipg // 8:] = b"\xff" * (BLOCK_SIZE - ipg // 8)
+
+        # Inode tables: root (inode 2) and the file inodes (zero-length).
+        def write_inode(ino, raw):
+            g = (ino - 1) // ipg
+            idx = (ino - 1) % ipg
+            block = layouts[g]["itable"] + idx // _INODES_PER_BLOCK
+            off = (idx % _INODES_PER_BLOCK) * 256
+            meta[block][off:off + 256] = raw
+
+        write_inode(2, _pack_inode(
+            mode=0o40755, size=4096, links=2, blocks=8,
+            times=self._max_mtime,
+            extents=_pack_extent_header(1, 4, 0)
+            + _pack_extent(0, 1, 0, root_block),
+        ))
+        for i, source in enumerate(self._sources):
+            write_inode(11 + i, _pack_inode(
+                mode=0o100000 | source.mode, size=0, links=1, blocks=0,
+                times=source.mtime,
+                extents=_pack_extent_header(0, 4, 0),
+            ))
+
+        self._build_root_dir(meta, root_block)
+
+        # Free counts come from the used counts so they always agree with the
+        # bitmaps (padding bits are not real blocks or inodes).
+        free_b_per_group = [
+            min(BLOCKS_PER_GROUP, blocks - g * BLOCKS_PER_GROUP) - used_blocks[g]
+            for g in range(groups)]
+        free_i_per_group = [ipg - used_inodes[g] for g in range(groups)]
+        free_blocks = sum(free_b_per_group)
+        free_inodes = sum(free_i_per_group)
+
+        # Write the bitmaps into their metadata blocks.
+        for g in range(groups):
+            meta[layouts[g]["bb"]][:] = block_bitmaps[g]
+            meta[layouts[g]["ib"]][:] = inode_bitmaps[g]
+
+        # Group descriptor table (one 32-byte descriptor per group).
+        gdt = bytearray(gdt_blocks * BLOCK_SIZE)
+        for g in range(groups):
+            L = layouts[g]
+            gdt[g * _DESC_SIZE:(g + 1) * _DESC_SIZE] = _pack_desc(
+                L["bb"], L["ib"], L["itable"],
+                free_b_per_group[g], free_i_per_group[g], 1 if g == 0 else 0)
+        for i in range(gdt_blocks):
+            meta[layouts[0]["gdt_start"] + i][:] = \
+                gdt[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE]
+
+        # Primary superblock at offset 1024 of block 0.
+        meta[0][1024:1024 + 1024] = \
+            self._pack_superblock(free_blocks, free_inodes, 0)
+
+        # Backup superblock (at offset 0) and GDT copy in each sparse group.
+        for g in range(1, groups):
+            if _is_sparse_super_group(g):
+                L = layouts[g]
+                meta[L["sb_block"]][0:1024] = \
+                    self._pack_superblock(free_blocks, free_inodes, g)
+                for i in range(gdt_blocks):
+                    meta[L["gdt_start"] + i][:] = \
+                        gdt[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE]
+
+        self._meta = {block: bytes(data) for block, data in meta.items()}
+
+    def read_into(self, out, n, start, nbytes):
+        """Copy ``[start, start + nbytes)`` of the volume into ``out[n:n + nbytes]``.
+
+        Raises ``IndexError`` if the image range is out of bounds and
+        ``ValueError`` if ``out`` is too short to hold ``nbytes`` bytes at
+        ``n``.
+        """
+        if start < 0 or nbytes < 0 or start + nbytes > len(self):
+            raise IndexError("image range out of bounds")
+        if n < 0 or n + nbytes > len(out):
+            raise ValueError("output buffer too short")
+        pos = start
+        end = start + nbytes
+        out_pos = n
+        while pos < end:
+            block = pos // BLOCK_SIZE
+            block_off = pos % BLOCK_SIZE
+            data = self._meta.get(block, _ZERO_BLOCK)
+            take = min(BLOCK_SIZE - block_off, end - pos)
+            out[out_pos:out_pos + take] = data[block_off:block_off + take]
+            pos += take
+            out_pos += take
+
+    def __getitem__(self, s):
+        """Read bytes by integer index or ``step == 1`` slice, like ``bytes``."""
+        if isinstance(s, slice):
+            if s.step not in (None, 1):
+                raise ValueError("only step == 1 slices are supported")
+            start, stop, _ = s.indices(len(self))
+            out = bytearray(stop - start)
+            self.read_into(out, 0, start, stop - start)
+            return bytes(out)
+        if isinstance(s, int):
+            idx = s
+            if idx < 0:
+                idx += len(self)
+            if idx < 0 or idx >= len(self):
+                raise IndexError("index out of range")
+            out = bytearray(1)
+            self.read_into(out, 0, idx, 1)
+            return out[0]
+        raise TypeError("indices must be integers or slices")
 
     def close(self):
         """Close every source descriptor; safe to call more than once."""

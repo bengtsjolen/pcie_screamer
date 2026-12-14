@@ -1,4 +1,7 @@
 import os
+import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -94,6 +97,131 @@ class TestSyntheticInputs(unittest.TestCase):
         self.assertEqual(parse_size("1T"), 1 << 40)
         with self.assertRaises(ValueError):
             parse_size("12Z")
+
+
+E2FSCK = shutil.which("e2fsck") or "/usr/sbin/e2fsck"
+DEBUGFS = shutil.which("debugfs") or "/usr/sbin/debugfs"
+DUMPE2FS = shutil.which("dumpe2fs") or "/usr/sbin/dumpe2fs"
+
+
+def _write_full(img, path):
+    with open(path, "wb") as f:
+        chunk = bytearray(1 << 20)
+        for off in range(0, len(img), len(chunk)):
+            n = min(len(chunk), len(img) - off)
+            out = memoryview(chunk)[:n]
+            img.read_into(out, 0, off, n)
+            f.write(out)
+
+
+def _debugfs(path, command):
+    proc = subprocess.run([DEBUGFS, "-R", command, path],
+                          capture_output=True, check=True)
+    banner, _, rest = proc.stdout.partition(b"\n")
+    return rest if banner.startswith(b"debugfs ") else proc.stdout
+
+
+class _SyntheticTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.img_path = str(self.root / "fs.img")
+
+    def _file(self, name, data):
+        p = self.root / name
+        p.write_bytes(data)
+        return str(p)
+
+
+class TestSyntheticMetadata(_SyntheticTest):
+    def _empty_files(self):
+        a = self.root / "hello.txt"; a.write_bytes(b"")
+        b = self.root / "run.sh"; b.write_bytes(b"")
+        os.chmod(a, 0o644)
+        os.chmod(b, 0o755)
+        return [str(a), str(b)]
+
+    def test_superblock_geometry_and_features(self):
+        img = SyntheticExt4(self._empty_files())
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        sb = open(self.img_path, "rb").read(2048)[1024:]
+        u16 = lambda o: struct.unpack_from("<H", sb, o)[0]
+        u32 = lambda o: struct.unpack_from("<I", sb, o)[0]
+        self.assertEqual(u16(0x38), 0xEF53)
+        self.assertEqual(u32(0x18), 2)
+        self.assertEqual(u32(0x20), 32768)
+        self.assertEqual(u32(0x28), 16)
+        self.assertEqual(u16(0x58), 256)
+        self.assertEqual(u32(0x54), 11)
+        self.assertEqual(u32(0x60), 0x42)
+        self.assertEqual(u32(0x64), 0x43)
+        self.assertEqual(u32(0x04), len(img) // 4096)
+        self.assertEqual(u16(0x3A), 1)
+
+    def test_e2fsck_accepts_the_volume(self):
+        if not os.path.exists(E2FSCK):
+            self.skipTest("e2fsck not installed")
+        img = SyntheticExt4(self._empty_files())
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        subprocess.run([E2FSCK, "-fn", self.img_path], check=True)
+
+    def test_debugfs_lists_names_modes_and_sizes(self):
+        if not os.path.exists(DEBUGFS):
+            self.skipTest("debugfs not installed")
+        img = SyntheticExt4(self._empty_files())
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        out = _debugfs(self.img_path, "ls -l /").decode()
+        self.assertIn("hello.txt", out)
+        self.assertIn("run.sh", out)
+        self.assertIn("100644", out)
+        self.assertIn("100755", out)
+
+    def test_dumpe2fs_reports_the_same_geometry(self):
+        if not os.path.exists(DUMPE2FS):
+            self.skipTest("dumpe2fs not installed")
+        img = SyntheticExt4(self._empty_files())
+        self.addCleanup(img.close)
+        _write_full(img, self.img_path)
+        out = subprocess.run([DUMPE2FS, "-h", self.img_path],
+                             capture_output=True, check=True).stdout.decode()
+        self.assertRegex(out, rf"Block count:\s+{len(img) // 4096}\b")
+        self.assertIn("Filesystem features:", out)
+        self.assertRegex(out, r"\bextent\b")
+        self.assertIn("large_file", out)
+
+    def test_boot_area_is_zero_and_superblock_is_in_block_zero(self):
+        img = SyntheticExt4(self._empty_files())
+        self.addCleanup(img.close)
+        self.assertEqual(img[0:1024], bytes(1024))
+        root = img._meta[0]  # block 0 also holds the superblock
+        self.assertEqual(struct.unpack_from("<H", root, 1024 + 0x38)[0], 0xEF53)
+
+    def test_free_block_reads_zero(self):
+        img = SyntheticExt4(self._empty_files())
+        self.addCleanup(img.close)
+        gdt = img._meta[1]
+        bb = struct.unpack_from("<I", gdt, 0x00)[0]
+        bitmap = img._meta[bb]
+        free = next(i for i in range(32768)
+                    if not (bitmap[i // 8] & (1 << (i % 8))))
+        self.assertEqual(img[free * 4096:(free + 1) * 4096], bytes(4096))
+
+    def test_slice_and_read_into_agree(self):
+        img = SyntheticExt4(self._empty_files())
+        self.addCleanup(img.close)
+        self.assertEqual(img[1024:1030], img._meta[0][1024:1030])
+        buf = bytearray(6)
+        img.read_into(buf, 0, 1024, 6)
+        self.assertEqual(bytes(buf), img[1024:1030])
+        self.assertEqual(img[len(img):], b"")
+        with self.assertRaises(ValueError):
+            img[::2]
+        with self.assertRaises(IndexError):
+            img[len(img)]
 
 
 if __name__ == "__main__":
