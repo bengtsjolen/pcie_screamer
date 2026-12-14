@@ -541,9 +541,6 @@ class _SyntheticLike:
     def __len__(self):
         return 4096
 
-    def __getitem__(self, s):
-        return self.data[s]
-
     def read_into(self, out, n, start, nbytes):
         out[n:n + nbytes] = self.data[start:start + nbytes]
 
