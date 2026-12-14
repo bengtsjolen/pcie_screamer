@@ -1,7 +1,6 @@
 # Synthesized ext4 image mode for the FT601 NVMe server
 
-Status: **approach approved in conversation** (2026-12-14); design awaiting
-approval.
+Status: **approved** (2026-12-14).
 Date: 2026-12-14
 
 ## Intent and why
@@ -135,6 +134,8 @@ A dependency-free module exposing:
 ```python
 class SyntheticExt4:
     kind = "synthetic"
+    file_count = 0    # number of source files
+    data_bytes = 0    # sum of source file sizes
 
     def __init__(self, files, size=None, label=""):
         """files: iterable of source paths, placed at their basenames."""
@@ -212,9 +213,12 @@ Emit a minimal ext4-compatible layout (an ext2-style volume with extents):
   blocks/inodes past the end of the volume/group are marked used.
 - **Identity.** `s_uuid` is derived deterministically from the file list
   (names, sizes, order) so repeated runs match; `s_volume_name` comes from
-  `--label` (default empty). Timestamps are the source file's mtime in
-  seconds (0 if unavailable), and `s_mtime`/`s_wtime` use the build time.
-  Modes/uid/gid as in Constraints.
+  `--label` (default empty). All time fields are derived from the inputs, not
+  the wall clock: each inode's atime/ctime/mtime is its source file's mtime in
+  seconds (0 if unavailable), and `s_mtime`, `s_wtime`, and `s_lastcheck` use
+  the maximum source mtime (0 if none). Two builds of the same unchanged
+  file list are therefore byte-identical, including the superblock. Modes,
+  uid, and gid as in Constraints.
 
 ### Volume sizing
 
@@ -228,8 +232,10 @@ minimum.
 
 - `serve(dev, image, ...)`: replace the `isinstance(image, DiskImage)` checks
   for status/cleanup with duck-typed attributes:
-  - status: `getattr(image, "kind", "resident")`, plus the existing
-    `file_size` note only for `DiskImage`.
+  - `DiskImage` gains `kind = "mapped"`; synthetic images are
+    `kind = "synthetic"`; plain `bytes` (`--load`) remain the default
+    `"resident"`. The existing mapped-mode log line is unchanged.
+  - The existing `file_size` note stays only for `DiskImage`.
   - cleanup: call `image.close()` when present.
   - For synthetic, print the file count and source byte total, e.g.
     `serving 75497472 blocks (38654705664 bytes, synthetic: 5 files,
@@ -273,6 +279,8 @@ opened.
     middle, and end) proves `large_file`, `i_size_hi`, and multi-extent
     placement without allocating 4 GiB on the test machine. Assert startup
     performs no `pread` of source data.
+  - Build the same small file list twice and assert the two volumes are
+    byte-identical (deterministic identity and timestamps).
   - Duplicate basenames, missing files, too-small `--size`, invalid names,
     and too many files produce clear errors.
   - Optional read-only loop mount when the test has the privilege; skip
@@ -280,9 +288,12 @@ opened.
 - **`test/test_nvme_ft601_proto.py`**: add cases that `pack_replies` and the
   HELLO block count work with a synthetic image, and that existing
   image/`--load` behavior and `DiskServer` tests are unchanged.
-- **End to end on hardware**: start the server in synthetic mode for the real
-  installer set, confirm the Android host mounts it read-only as ext4 and can
-  read the 35 GB zip (checksum), and confirm current image mode still works.
+- **Hardware acceptance (operator step, not an implementer task)**: start the
+  server in synthetic mode for the real installer set, confirm the Android
+  host mounts it read-only as ext4 and can read the 35 GB zip (checksum), and
+  confirm current image mode still works. The implementer's branch is done
+  when the automated tests pass; this checklist is handed to the author,
+  who has the FT601 and Android host.
 
 ## What is left to the builder
 
