@@ -203,6 +203,8 @@ class DiskImage:
     memory.
     """
 
+    kind = "mapped"
+
     def __init__(self, path):
         self.path = path
         self._file = open(path, "rb")
@@ -253,6 +255,9 @@ def _put_payload(out, n, image, start, nbytes):
     """
     if isinstance(image, DiskImage):
         src, limit = image.view, image.file_size
+    elif hasattr(image, "read_into"):
+        image.read_into(out, n, start, nbytes)
+        return
     else:
         src, limit = image, len(image)
     end = start + nbytes
@@ -2625,9 +2630,11 @@ def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
         time.sleep(0.2)
     if ready is not None:
         ready.set()
-    where = "mapped" if isinstance(image, DiskImage) else "resident"
+    where = getattr(image, "kind", "resident")
     note = ""
-    if isinstance(image, DiskImage) and image.file_size != len(image):
+    if where == "synthetic":
+        note = f": {image.file_count} files, {image.data_bytes} bytes"
+    elif isinstance(image, DiskImage) and image.file_size != len(image):
         note = f", file is {image.file_size} bytes"
     print(f"serving {nblocks} blocks ({len(image)} bytes, {where}{note})", flush=True)
     out = bytearray(OUT_BYTES)
@@ -3180,8 +3187,9 @@ def main():
             dev.close()
         if tunnel is not None:
             tunnel.close()
-        if isinstance(image, DiskImage):
-            image.close()
+        close = getattr(image, "close", None)
+        if close is not None:
+            close()
 
 
 if __name__ == "__main__":

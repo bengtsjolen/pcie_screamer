@@ -1,10 +1,13 @@
 """Framing for the FT601 disk server, without the USB device."""
 
+import contextlib
+import io
 import os
 import signal
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -20,11 +23,11 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                ft601_config_reply, ft601_memory_reply, load_image,
                                logical_to_wire, memory_request, _bswap32,
                                _is_inactivity_arm,
-                               open_image, pack_data,
+                               open_image, pack_data, _put_payload,
                                relay_memory_ops, relay_payload, relay_trace_lines,
                                pack_hello, pack_reg, pack_replies, pack_tunnel,
                                parse_header, pcileech_beats, pop_reply,
-                               register_frames, swap_words, take_burst,
+                               register_frames, serve, swap_words, take_burst,
                                tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
                                wire_to_words, DiskServer, RelayCollision, TunnelHub,
                                _offer_hello,
@@ -524,6 +527,91 @@ class _QuietImage:
 
     def close(self):
         self.closed = True
+
+
+class _SyntheticLike:
+    kind = "synthetic"
+    file_count = 1
+    data_bytes = 4096
+
+    def __init__(self):
+        self.data = bytes(range(256)) * 16
+        self.closed = False
+
+    def __len__(self):
+        return 4096
+
+    def __getitem__(self, s):
+        return self.data[s]
+
+    def read_into(self, out, n, start, nbytes):
+        out[n:n + nbytes] = self.data[start:start + nbytes]
+
+    def close(self):
+        self.closed = True
+
+
+class SyntheticServerTests(unittest.TestCase):
+    def test_disk_image_kind_is_mapped(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "disk.img")
+            open(p, "wb").write(bytes(4096))
+            image = open_image(p)
+            self.addCleanup(image.close)
+            self.assertEqual(image.kind, "mapped")
+
+    def test_serve_banner_is_mapped_for_a_real_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "disk.img")
+            open(p, "wb").write(bytes(4096))
+            image = open_image(p)
+            stop = threading.Event(); stop.set()
+            out = io.StringIO()
+            with mock.patch("nvme_ft601_server._offer_hello", return_value=True), \
+                    contextlib.redirect_stdout(out):
+                serve(_QuietDevice(), image, stop=stop)
+            image.close()
+        self.assertIn("(4096 bytes, mapped)", out.getvalue())
+
+    def test_serve_banner_reports_synthetic_counts(self):
+        image = _SyntheticLike()
+        stop = threading.Event(); stop.set()
+        out = io.StringIO()
+        with mock.patch("nvme_ft601_server._offer_hello", return_value=True), \
+                contextlib.redirect_stdout(out):
+            serve(_QuietDevice(), image, stop=stop)
+        self.assertIn("(4096 bytes, synthetic: 1 files, 4096 bytes)",
+                      out.getvalue())
+
+    def test_put_payload_uses_read_into(self):
+        image = _SyntheticLike()
+        out = bytearray(4096)
+        _put_payload(out, 0, image, 0, 4096)
+        self.assertEqual(bytes(out), image.data)
+
+    def test_hello_reports_the_synthetic_block_count(self):
+        image = _SyntheticLike()
+        dev = _ReloadDevice()
+        stop = threading.Event(); stop.set()
+        hellos = []
+
+        def record_hello(dev, hello, *args, **kwargs):
+            hellos.append(hello)
+            return True
+
+        with mock.patch("nvme_ft601_server._offer_hello",
+                        side_effect=record_hello), \
+                contextlib.redirect_stdout(io.StringIO()):
+            serve(dev, image, stop=stop)
+        header = struct.unpack_from("<IIII", swap_words(hellos[0]))
+        self.assertEqual(header, (MAGIC, OP_HELLO, 8, BLOCK))
+
+    def test_pack_replies_synthetic_matches_bytes(self):
+        image = _SyntheticLike()
+        out = bytearray(HEADER.size + 512)
+        n = pack_replies(out, 0, image, [(0, 1)])
+        self.assertEqual(bytes(out[:n]),
+                         _on_wire(HEADER.pack(MAGIC, OP_DATA, 0, 1)) + image.data[:512])
 
 
 class StopTests(unittest.TestCase):
