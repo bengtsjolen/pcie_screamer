@@ -554,7 +554,8 @@ class SyntheticServerTests(unittest.TestCase):
     def test_disk_image_kind_is_mapped(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "disk.img")
-            open(p, "wb").write(bytes(4096))
+            with open(p, "wb") as f:
+                f.write(bytes(4096))
             image = open_image(p)
             self.addCleanup(image.close)
             self.assertEqual(image.kind, "mapped")
@@ -562,7 +563,8 @@ class SyntheticServerTests(unittest.TestCase):
     def test_serve_banner_is_mapped_for_a_real_image(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "disk.img")
-            open(p, "wb").write(bytes(4096))
+            with open(p, "wb") as f:
+                f.write(bytes(4096))
             image = open_image(p)
             stop = threading.Event(); stop.set()
             out = io.StringIO()
@@ -1178,6 +1180,10 @@ class SyntheticCliTests(unittest.TestCase):
                  "--size", "8M", "--label", "INSTALLER"])
         self.assertEqual(len(serve.call_args.args[1]), 8 << 20)
         self.assertEqual(serve.call_args.args[1]._label, "INSTALLER")
+
+    def test_empty_label_without_files_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            self._run_main(["nvme_ft601_server.py", "--label", ""])
 
 
 if __name__ == "__main__":

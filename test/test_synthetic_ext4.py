@@ -146,7 +146,8 @@ class TestSyntheticMetadata(_SyntheticTest):
         img = SyntheticExt4(self._empty_files())
         self.addCleanup(img.close)
         _write_full(img, self.img_path)
-        sb = open(self.img_path, "rb").read(2048)[1024:]
+        with open(self.img_path, "rb") as f:
+            sb = f.read(2048)[1024:]
         u16 = lambda o: struct.unpack_from("<H", sb, o)[0]
         u32 = lambda o: struct.unpack_from("<I", sb, o)[0]
         self.assertEqual(u16(0x38), 0xEF53)

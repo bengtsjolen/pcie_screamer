@@ -110,18 +110,18 @@ def _choose_ipg(groups, file_count):
 def _extent_reserve_blocks(groups, file_sizes):
     """Upper bound on the leaf/index blocks every file's extent tree needs.
 
-    A file's data is at most one run per group, so it yields at most ``groups``
-    extents; each extent covers at most ``BLOCKS_PER_GROUP`` blocks, so
-    ``ceil(file_blocks / BLOCKS_PER_GROUP) + groups`` is a safe upper bound on
-    the number of extents. Leaves hold ``_EXTENTS_PER_BLOCK`` extents each and
-    index nodes hold ``_EXTENTS_PER_BLOCK`` pointers each.
+    File data is placed contiguously across group free ranges, so a file
+    touches at most ``ceil(file_blocks / BLOCKS_PER_GROUP) + 1`` groups
+    regardless of total volume size. Each extent covers at most
+    ``BLOCKS_PER_GROUP`` blocks; leaves hold ``_EXTENTS_PER_BLOCK`` extents
+    each and index nodes hold ``_EXTENTS_PER_BLOCK`` pointers each.
     """
     reserve = 0
     for size in file_sizes:
         file_blocks = _ceil_div(size, BLOCK_SIZE)
         if file_blocks == 0:
             continue
-        extents = _ceil_div(file_blocks, BLOCKS_PER_GROUP) + groups
+        extents = _ceil_div(file_blocks, BLOCKS_PER_GROUP) + 1
         leaves = _ceil_div(extents, _EXTENTS_PER_BLOCK)
         index_blocks = _ceil_div(leaves, _EXTENTS_PER_BLOCK)
         reserve += leaves + index_blocks
@@ -565,6 +565,8 @@ class SyntheticExt4:
         # not used is returned below once each tree is built.
         reserve = _extent_reserve_blocks(groups, [s.size for s in self._sources])
         reserve_start = root_block + 1
+        if reserve_start + reserve > min(BLOCKS_PER_GROUP, blocks):
+            raise ValueError("extent reserve exceeds group 0")
         mark_range(reserve_start, reserve)
 
         # Free data ranges per group: everything after that group's inode table
@@ -704,17 +706,11 @@ class SyntheticExt4:
                 extent_list = []
                 logical = 0
                 for phys, length in file_runs[i]:
-                    L = length
-                    p = phys
-                    while L > BLOCKS_PER_GROUP:
-                        extent_list.append((logical, BLOCKS_PER_GROUP, 0, p))
-                        logical += BLOCKS_PER_GROUP
-                        p += BLOCKS_PER_GROUP
-                        L -= BLOCKS_PER_GROUP
-                    if L:
-                        extent_list.append((logical, L, 0, p))
-                        logical += L
+                    extent_list.append((logical, length, 0, phys))
+                    logical += length
                 extents, tree_blocks = build_tree(extent_list)
+            if (data_blocks + tree_blocks) * 8 > 0xFFFFFFFF:
+                raise ValueError("file exceeds ext4 large_file block count limit")
             write_inode(11 + i, _pack_inode(
                 mode=0o100000 | source.mode, size=source.size, links=1,
                 blocks=(data_blocks + tree_blocks) * 8, times=source.mtime,

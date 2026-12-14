@@ -252,8 +252,9 @@ def load_image(path):
 def _put_payload(out, n, image, start, nbytes):
     """Copy `nbytes` of the image at `start` into `out`, byte for byte.
 
-    The FPGA byte-swaps these words. A short tail is zero-padded; the file
-    is not modified.
+    The FPGA byte-swaps these words. A `DiskImage` or plain-bytes image is
+    zero-padded here when its tail is short; a `read_into` image pads its own
+    short tail. The file is not modified.
     """
     if isinstance(image, DiskImage):
         src, limit = image.view, image.file_size
@@ -3146,7 +3147,7 @@ def main():
                         help="Read the file list (one path per line, # comments) from LIST")
     parser.add_argument("--size", type=_size_arg, metavar="BYTES",
                         help="Synthetic volume size, e.g. 8M (default: sized to fit the files)")
-    parser.add_argument("--label", default="",
+    parser.add_argument("--label", default=None,
                         help="Synthetic ext4 volume label (up to 16 bytes)")
     parser.add_argument("--lib", default="libftd3xx.so",
                         help="libftd3xx shared library (default: libftd3xx.so on the loader path)")
@@ -3185,13 +3186,13 @@ def main():
             paths = list(args.files or [])
             if args.files_from:
                 paths += _read_files_from(args.files_from)
-            image = SyntheticExt4(paths, size=args.size, label=args.label)
+            image = SyntheticExt4(paths, size=args.size, label=args.label or "")
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
     else:
         if args.size is not None:
             parser.error("--size requires --files or --files-from")
-        if args.label:
+        if args.label is not None:
             parser.error("--label requires --files or --files-from")
         if not args.image:
             parser.error("the following arguments are required: image")
