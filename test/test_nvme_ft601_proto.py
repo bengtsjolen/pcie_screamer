@@ -35,6 +35,8 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                Ft601Lost, Ft601Missing, OP_RELOAD, pack_reload,
                                send_reload)
 
+from synthetic_ext4 import SyntheticExt4
+
 
 def _leechcore_mrd(addr, nwords, tag):
     """Wire bytes of one LeechCore memory read, headers endian-swapped."""
@@ -1096,6 +1098,86 @@ class RelayTests(unittest.TestCase):
             self.assertTrue(hub.resume_disk)
         finally:
             hub.close()
+
+
+class SyntheticCliTests(unittest.TestCase):
+    def _run_main(self, argv, serve_side_effect=KeyboardInterrupt):
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch("nvme_ft601_server.open_ft601",
+                           return_value=_QuietDevice()), \
+                mock.patch("nvme_ft601_server.serve",
+                           side_effect=serve_side_effect) as serve:
+            main()
+        return serve
+
+    def test_files_build_a_synthetic_image_and_close_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.bin")
+            with open(p, "wb") as f:
+                f.write(b"a" * 10)
+            closed = []
+            original = SyntheticExt4.close
+            def close(self):
+                closed.append(self); original(self)
+            with mock.patch.object(SyntheticExt4, "close", close):
+                serve = self._run_main(["nvme_ft601_server.py", "--files", p])
+        image = serve.call_args.args[1]
+        self.assertEqual(image.kind, "synthetic")
+        self.assertEqual(image.file_count, 1)
+        self.assertEqual(len(closed), 1)
+
+    def test_files_from_combines_comments_and_blank_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "a.bin")
+            with open(a, "wb") as f:
+                f.write(b"a")
+            b = os.path.join(d, "b.bin")
+            with open(b, "wb") as f:
+                f.write(b"b")
+            listing = os.path.join(d, "files.txt")
+            with open(listing, "w") as f:
+                f.write(f"# install set\n\n{a}\n{b}\n")
+            serve = self._run_main(
+                ["nvme_ft601_server.py", "--files-from", listing])
+        self.assertEqual(serve.call_args.args[1].file_count, 2)
+
+    def test_positional_image_still_works(self):
+        image = _QuietImage()
+        with mock.patch("nvme_ft601_server.open_image", return_value=image) as oi:
+            serve = self._run_main(["nvme_ft601_server.py", "disk.img"])
+        oi.assert_called_once_with("disk.img")
+        self.assertEqual(serve.call_args.args[1], image)
+
+    def test_load_and_files_are_rejected(self):
+        with self.assertRaises(SystemExit):
+            self._run_main(["nvme_ft601_server.py", "--load", "--files", "x"])
+
+    def test_image_and_files_are_mutually_exclusive(self):
+        with self.assertRaises(SystemExit):
+            self._run_main(["nvme_ft601_server.py", "disk.img", "--files", "x"])
+
+    def test_no_image_and_no_files_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            self._run_main(["nvme_ft601_server.py"])
+
+    def test_missing_file_fails_before_opening_the_device(self):
+        with mock.patch.object(sys, "argv",
+                               ["nvme_ft601_server.py", "--files", "/no/such"]), \
+                mock.patch("nvme_ft601_server.open_ft601") as of:
+            with self.assertRaises(SystemExit):
+                main()
+        of.assert_not_called()
+
+    def test_size_and_label_are_passed_through(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.bin")
+            with open(p, "wb") as f:
+                f.write(b"a")
+            serve = self._run_main(
+                ["nvme_ft601_server.py", "--files", p,
+                 "--size", "8M", "--label", "INSTALLER"])
+        self.assertEqual(len(serve.call_args.args[1]), 8 << 20)
+        self.assertEqual(serve.call_args.args[1]._label, "INSTALLER")
 
 
 if __name__ == "__main__":

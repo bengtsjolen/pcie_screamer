@@ -10,8 +10,9 @@ bitstream, is still built by the default command and was brought up earlier.
 `soc_nvme_squirrel.py` turns the LambdaConcept PCIe Screamer **Squirrel**
 (XC7A35T) into a PCIe **NVMe controller**. A VexRiscv CPU runs the NVMe
 protocol in firmware. With `--ft601` the sectors come from
-`software/nvme_ft601_server.py`, which maps a disk image file (or reads it
-into memory with `--load`). Without `--ft601` the sectors come from a FAT12
+`software/nvme_ft601_server.py`, which maps a disk image file, reads it into
+memory with `--load`, or synthesizes a read-only ext4 volume from a file list
+(`--files` / `--files-from`). Without `--ft601` the sectors come from a FAT12
 image baked into the bitstream, 64 KiB by default. The `nvmeN` index is not
 stable; find the drive by PCI address and by the model, `FPGA NVMe USB` or
 `FPGA NVMe ROM`.
@@ -50,7 +51,8 @@ host NVMe driver ── PCIe Gen2 x1 ──▶ S7PCIEPHY  (class 0x010802, MSI)
                            │  file bytes, payload words swapped back
                         FT601 link
                            ▲
-                        server: a plain disk image, mapped (or --load)
+                        server: a plain disk image, mapped (or --load),
+                                or a synthetic ext4 built from files
 
               ROM build:   64 KiB FAT12 image in BRAM, read by the CPU
 ```
@@ -99,7 +101,7 @@ FT601 build only:
 | `gateware/disk_read_dma.py` | `DiskReadDMA`: sends READ headers, swaps payload words back, posts them to host memory |
 | `gateware/ft601_link.py` | `FT601CpuLink`: byte-swaps every FT601 word. Headers are restored; payload is swapped again by `DiskReadDMA` |
 | `gateware/ft601.py` | `FT601Sync` PHY (shared with the pcileech designs) |
-| `software/nvme_ft601_server.py` | Host side: maps a plain disk image and serves it over the FT601 |
+| `software/nvme_ft601_server.py` | Host side: serves a mapped image, a resident `--load` image, or a synthetic ext4 built from files over the FT601 |
 | `software/nvme_fpga_stat.py` | Read-path profile, fault record and tuning knobs, through the nvme driver |
 | `test/test_disk_read_dma.py` | Migen sim for `DiskReadDMA`, including timeouts and cancels |
 | `test/test_ft601_phy.py` | `FT601Sync` against a model of the chip that fills up |
@@ -306,15 +308,33 @@ bitstream.
 
 `python soc_nvme_squirrel.py --ft601 --build` is the same controller with the
 disk ROM left out. Block data comes from `software/nvme_ft601_server.py`,
-which maps a plain disk image and serves it over the FT601 (pipes `0x02` /
-`0x82`, the same ones as `software/ft601.c`). The file is not loaded and
+which serves a plain disk image over the FT601 (pipes `0x02` / `0x82`, the
+same ones as `software/ft601.c`): it maps the image by default, reads it into
+memory with `--load`, or synthesizes a read-only ext4 volume from a file list
+(`--files PATH...` / `--files-from LIST`). The mapped file is not loaded and
 not rewritten, so it can be larger than the machine's RAM. `--load` reads
 it into memory instead, for a file small enough to stay resident so a test
 does not take page faults and miss the 100 ms reply deadline. The `serving`
-line says `mapped` or `resident`. A short last block is zero-padded in the
-reply only. The message layout is a 16-byte
+line says `mapped`, `resident`, or `synthetic: N files, M bytes`. A short
+last block is zero-padded in the reply only. The message layout is a 16-byte
 header (`magic 0x314D564E`, opcode, two arguments) documented at the top of
 that server and in `software/soc_nvme/main.c`.
+
+A synthetic volume needs no image file: its filesystem metadata is built in
+memory from the file list and the file bytes are read from the sources on
+demand, so the disk is served read-only:
+
+```bash
+# No image file: synthesize ext4 from the extracted installer set
+venv/bin/python software/nvme_ft601_server.py \
+    --files-from installer-files.txt --label INSTALLER
+```
+
+The banner for that mode is `serving ... synthetic: N files, M bytes`, and
+the disk remains read-only (writes are rejected, as for the other modes).
+`installer-files.txt` is a plain UTF-8 list, one path per line; blank lines
+and `#` comments are skipped. `--size BYTES` (e.g. `8M`) fixes the volume
+size instead of sizing it to fit, and `--label` sets the ext4 volume label.
 
 DATA payload bytes are copied from the file as they are. The FT601 link
 byte-swaps every word, and `DiskReadDMA` swaps each payload word back, so
@@ -364,7 +384,9 @@ same boot, has oopsed the kernel there. This sequence has worked every time:
    (`./program.sh <bitstream.bin>`). Do not rescan.
 2. Power-cycle the host. The boot probe ends with `Device not ready; aborting
    initialisation, CSTS=0x0` and leaves the device unbound.
-3. Start `nvme_ft601_server.py <image>` and wait for its `serving` line.
+3. Start `nvme_ft601_server.py <image>` — or
+   `nvme_ft601_server.py --files-from installer-files.txt --label INSTALLER`
+   for a synthetic volume — and wait for its `serving` line.
 4. Remove the device again and rescan its bridge once:
    `echo 1 > /sys/bus/pci/devices/<bridge>/rescan`. Never the global rescan.
 

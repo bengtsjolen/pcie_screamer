@@ -119,6 +119,8 @@ import threading
 import time
 import zlib
 
+from synthetic_ext4 import SyntheticExt4, parse_size
+
 MAGIC = 0x314D564E
 OP_HELLO = 1
 OP_READ = 2
@@ -3113,11 +3115,39 @@ class DiskServer:
             image.close()
 
 
+def _size_arg(text):
+    """argparse type for --size: parse_size, or an ArgumentTypeError."""
+    try:
+        return parse_size(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
+def _read_files_from(path):
+    """Source paths from a UTF-8 list file: one per line, comments and blanks skipped."""
+    paths = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            paths.append(line)
+    return paths
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("image", nargs="?", help="Plain disk image file")
     parser.add_argument("--load", action="store_true",
                         help="Read the image into memory instead of mapping it")
+    parser.add_argument("--files", nargs="+", metavar="PATH",
+                        help="Serve a synthetic read-only ext4 volume built from these files")
+    parser.add_argument("--files-from", metavar="LIST",
+                        help="Read the file list (one path per line, # comments) from LIST")
+    parser.add_argument("--size", type=_size_arg, metavar="BYTES",
+                        help="Synthetic volume size, e.g. 8M (default: sized to fit the files)")
+    parser.add_argument("--label", default="",
+                        help="Synthetic ext4 volume label (up to 16 bytes)")
     parser.add_argument("--lib", default="libftd3xx.so",
                         help="libftd3xx shared library (default: libftd3xx.so on the loader path)")
     parser.add_argument("--tunnel", metavar="ADDR:PORT",
@@ -3145,9 +3175,27 @@ def main():
     if args.reload:
         send_reload(args.lib)
         return
-    if not args.image:
-        parser.error("the following arguments are required: image")
-    image = load_image(args.image) if args.load else open_image(args.image)
+
+    if args.files or args.files_from:
+        if args.image:
+            parser.error("image and --files are mutually exclusive")
+        if args.load:
+            parser.error("--load cannot be used with --files")
+        try:
+            paths = list(args.files or [])
+            if args.files_from:
+                paths += _read_files_from(args.files_from)
+            image = SyntheticExt4(paths, size=args.size, label=args.label)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    else:
+        if args.size is not None:
+            parser.error("--size requires --files or --files-from")
+        if args.label:
+            parser.error("--label requires --files or --files-from")
+        if not args.image:
+            parser.error("the following arguments are required: image")
+        image = load_image(args.image) if args.load else open_image(args.image)
     tunnel = None
     if args.tunnel or args.udp6 or args.udp8 or args.udpraw or args.relay:
         tunnel = TunnelHub(args.tunnel, args.udp6, args.udp8, args.udpraw, args.relay)
