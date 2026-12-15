@@ -125,6 +125,7 @@ import sys
 import threading
 import time
 import zlib
+from typing import NamedTuple, Optional
 
 from synthetic_ext4 import SyntheticExt4, parse_size
 
@@ -2920,6 +2921,43 @@ def query_gateware_version(dev, timeout=1.0, cookie=0x56455253):
             end()
 
 
+class GatewareInfo(NamedTuple):
+    """What is loaded on the FT601, and its NVMe build version.
+
+    ``kind`` is ``"pcileech"`` or ``"nvme"``. ``version`` is the NVMe
+    firmware's build string when the image reports one, otherwise ``None``.
+    PCILeech builds always carry ``version=None``: the 4.14 they report is the
+    PCILeech compatibility register, not this gateware's build version.
+    """
+
+    kind: str
+    version: Optional[str]
+
+
+def probe_gateware_info(server=None, *, lib=None, timeout=50):
+    """Identify the gateware on the FT601 as a ``GatewareInfo``.
+
+    With a running ``DiskServer`` the answer is its cached startup query and no
+    second FT601 is opened (a running server is necessarily serving the NVMe
+    image). Otherwise the FT601 is opened, probed, and closed again. ``lib``
+    names the FT601 library; the default is the server's own when one is given,
+    else ``libftd3xx.so``. A missing chip exits like ``--probe`` does.
+    """
+    if server is not None and getattr(server, "running", False):
+        return GatewareInfo("nvme", getattr(server, "_version", None))
+    if lib is None:
+        lib = getattr(server, "_lib", None) or "libftd3xx.so"
+    dev = open_ft601(lib, wait=False)
+    try:
+        kind = probe_gateware(dev, timeout=timeout)
+        version = None
+        if kind == "nvme":
+            version = query_gateware_version(dev)
+        return GatewareInfo(kind, version)
+    finally:
+        dev.close()
+
+
 def open_ft601(libname, wait=False):
     """Open the FT601. The first attempt exits if it is absent.
 
@@ -3065,6 +3103,7 @@ class DiskServer:
         self._dev = None
         self._image = None
         self._tunnel = None
+        self._version = None
         self.error = None
 
     @property
@@ -3082,6 +3121,7 @@ class DiskServer:
             self._reload.clear()
             self._reload_armed = False
             self.error = None
+            self._version = None
             image = None
             tunnel = None
             try:
@@ -3173,6 +3213,14 @@ class DiskServer:
         else:
             send_reload(self._lib)      # inline open->send->close (user's pick)
 
+    def probe(self, *, timeout=50):
+        """Identify the gateware this server (or the chip) is serving.
+
+        While running, answers from the version cached at startup without
+        opening a second FT601. Otherwise opens, probes, and closes the chip.
+        """
+        return probe_gateware_info(self, timeout=timeout)
+
     def _close_dev(self, dev):
         """The cleanup _run() has always done for the device it owned."""
         if dev is None:
@@ -3204,6 +3252,13 @@ class DiskServer:
         try:
             self._dev = open_ft601(self._lib, wait=False)
             self._dev.stop_flag = self._stop
+            # Cache the NVMe build version before serving so probe() can answer
+            # while the serve loop owns the device. Opcode 11 works before HELLO
+            # and old firmware just times it out, so a miss is not a fault.
+            try:
+                self._version = query_gateware_version(self._dev, timeout=0.1)
+            except Exception:
+                self._version = None
             while True:
                 try:
                     serve(self._dev, self._image, self._tunnel, stop=self._stop,
@@ -3247,6 +3302,7 @@ class DiskServer:
     def _release(self):
         tunnel, self._tunnel = self._tunnel, None
         image, self._image = self._image, None
+        self._version = None
         if tunnel is not None:
             tunnel.close()
         _close_image(image)

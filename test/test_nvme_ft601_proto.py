@@ -33,7 +33,8 @@ from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
                                wire_to_words, DiskServer, RelayCollision, TunnelHub,
                                _offer_hello,
-                               RELAY_IDLE, probe_gateware, relay_end, main,
+                               RELAY_IDLE, probe_gateware, probe_gateware_info,
+                               GatewareInfo, relay_end, main,
                                Ft601Lost, Ft601Missing, OP_RELOAD, pack_reload,
                                send_reload)
 
@@ -1175,6 +1176,94 @@ class VersionProbeCliTests(unittest.TestCase):
         self.assertEqual(text.strip(), "pcileech")
         query.assert_not_called()
         self.assertTrue(dev.closed)
+
+
+class GatewareInfoTests(unittest.TestCase):
+    def _probe(self, kind, version, **kwargs):
+        dev = _QuietDevice()
+        with mock.patch("nvme_ft601_server.open_ft601",
+                        return_value=dev) as open_ft601, \
+                mock.patch("nvme_ft601_server.probe_gateware",
+                           return_value=kind), \
+                mock.patch("nvme_ft601_server.query_gateware_version",
+                           return_value=version) as query:
+            info = probe_gateware_info(**kwargs)
+        return info, dev, open_ft601, query
+
+    def test_info_reports_nvme_with_version(self):
+        version = "2026-12-15-a1497ff*"
+        info, dev, open_ft601, query = self._probe("nvme", version)
+        self.assertEqual(info, GatewareInfo("nvme", version))
+        open_ft601.assert_called_once_with("libftd3xx.so", wait=False)
+        query.assert_called_once()
+        self.assertTrue(dev.closed)
+
+    def test_info_reports_pcileech_without_querying_version(self):
+        info, dev, open_ft601, query = self._probe("pcileech", None)
+        self.assertEqual(info, GatewareInfo("pcileech", None))
+        open_ft601.assert_called_once_with("libftd3xx.so", wait=False)
+        query.assert_not_called()
+        self.assertTrue(dev.closed)
+
+    def test_info_reports_nvme_without_version(self):
+        info, dev, open_ft601, query = self._probe("nvme", None)
+        self.assertEqual(info, GatewareInfo("nvme", None))
+        query.assert_called_once()
+        self.assertTrue(dev.closed)
+
+    def test_info_uses_the_explicit_library(self):
+        dev = _QuietDevice()
+        with mock.patch("nvme_ft601_server.open_ft601",
+                        return_value=dev) as open_ft601, \
+                mock.patch("nvme_ft601_server.probe_gateware",
+                           return_value="nvme"), \
+                mock.patch("nvme_ft601_server.query_gateware_version",
+                           return_value="v"):
+            info = probe_gateware_info(lib="custom.so")
+        self.assertEqual(info, GatewareInfo("nvme", "v"))
+        open_ft601.assert_called_once_with("custom.so", wait=False)
+        self.assertTrue(dev.closed)
+
+    def test_info_uses_a_stopped_servers_library(self):
+        dev = _QuietDevice()
+        server = DiskServer("disk.img", lib="custom.so")
+        with mock.patch("nvme_ft601_server.open_ft601",
+                        return_value=dev) as open_ft601, \
+                mock.patch("nvme_ft601_server.probe_gateware",
+                           return_value="nvme"), \
+                mock.patch("nvme_ft601_server.query_gateware_version",
+                           return_value=None):
+            info = probe_gateware_info(server)
+        self.assertEqual(info, GatewareInfo("nvme", None))
+        open_ft601.assert_called_once_with("custom.so", wait=False)
+        self.assertTrue(dev.closed)
+
+    def test_info_from_a_running_server_uses_the_cached_version(self):
+        version = "2026-12-15-a1497ff*"
+        dev = _QuietDevice()
+        image = _QuietImage()
+        with mock.patch("nvme_ft601_server.open_ft601",
+                        return_value=dev) as open_ft601, \
+                mock.patch("nvme_ft601_server.open_image",
+                           return_value=image), \
+                mock.patch("nvme_ft601_server._offer_hello",
+                           return_value=True), \
+                mock.patch("nvme_ft601_server.query_gateware_version",
+                           return_value=version) as query:
+            server = DiskServer("disk.img")
+            server.start()
+            try:
+                self.assertEqual(probe_gateware_info(server),
+                                 GatewareInfo("nvme", version))
+                self.assertEqual(server.probe(), GatewareInfo("nvme", version))
+            finally:
+                server.stop()
+        open_ft601.assert_called_once_with("libftd3xx.so", wait=False)
+        query.assert_called_once()
+        self.assertFalse(server.running)
+        self.assertIsNone(server.error)
+        self.assertTrue(dev.closed)
+        self.assertTrue(image.closed)
 
 
 class RelayTests(unittest.TestCase):

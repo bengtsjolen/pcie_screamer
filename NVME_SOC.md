@@ -413,6 +413,29 @@ which computes `BUILD_VERSION` from `BUILD_DATE` (`date -u +%Y-%m-%d`),
 reply (status 0) whose payload words pack the ASCII string big-endian, four
 bytes per dword, at most 32 characters.
 
+The same probe is an importable API for applications that use `DiskServer`:
+
+```python
+# with software/ on PYTHONPATH
+from nvme_ft601_server import DiskServer, probe_gateware_info
+
+info = probe_gateware_info()          # connects, probes, disconnects
+# or while a DiskServer is running:
+info = server.probe()
+print(info.kind, info.version)        # "pcileech None" or "nvme 2026-12-15-a1497ff*"
+```
+
+`probe_gateware_info()` returns a `GatewareInfo` named tuple with `kind`
+(`"pcileech"` or `"nvme"`) and `version`. A PCILeech build always has
+`version=None` — the 4.14 it reports is the PCILeech compatibility register,
+not this gateware's build version — and old NVMe firmware that predates
+opcode 11 also reports `version=None`. Called with a running `DiskServer` (or
+through `server.probe()`), the answer comes from the version the server cached
+at startup, so no second FT601 is opened and the live serving loop is not
+touched; a stopped server, or no server, opens the chip, probes, and closes it
+again. Pass `lib=` to name the FT601 library (defaults to the server's own,
+else `libftd3xx.so`).
+
 ### Bring-up on a host that is also the USB host
 
 On the test machine the server and the NVMe driver run on the same host.
