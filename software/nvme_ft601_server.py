@@ -139,6 +139,7 @@ OP_REPLY = 7
 OP_STREAM = 8
 OP_REG = 9
 OP_RELOAD = 10
+OP_VERSION = 11
 # Beat words, not TLPs. A message holds as many TLPs as fit in this.
 TUNNEL_MAX_WORDS = 1 << 20
 STREAM_MAX_DWORDS = 4 << 20
@@ -286,6 +287,10 @@ def pack_hello(nblocks):
 
 def pack_reload():
     return HEADER.pack(MAGIC, OP_RELOAD, 0, 0)
+
+
+def pack_version(cookie=0):
+    return HEADER.pack(MAGIC, OP_VERSION, cookie & 0xFFFFFFFF, 0)
 
 
 def _tlp_len(fmt_type, nwords):
@@ -2875,6 +2880,46 @@ def probe_gateware(dev, timeout=50):
             end()
 
 
+def query_gateware_version(dev, timeout=1.0, cookie=0x56455253):
+    """Return the NVMe build-version string, or ``None``.
+
+    Asks firmware opcode 11 (VERSION) for the compile-time ``BUILD_VERSION``
+    string (e.g. ``2026-12-15-a1497ff*``), returned as an opcode-7 reply whose
+    payload dwords are big-endian groups of four ASCII bytes. The IN session is
+    closed before the command and again before returning. The caller owns the
+    device and closes it.
+    """
+    end = getattr(dev, "end_read", None)
+    if not dev.write(swap_words(pack_version(cookie))):
+        if end is not None:
+            end()
+        raise RuntimeError("ft601 version write failed")
+    try:
+        deadline = time.monotonic() + timeout
+        words = []
+        while True:
+            left_ms = int((deadline - time.monotonic()) * 1000)
+            if left_ms <= 0:
+                return None
+            words.extend(dev.read_words(min(50, left_ms)))
+            reply = pop_reply(words)
+            if reply is None:
+                continue
+            reply_cookie, status, payload = reply
+            if reply_cookie != cookie:
+                continue
+            if status != ST_OK:
+                return None
+            data = logical_to_wire(payload)
+            nul = data.find(b"\x00")
+            if nul >= 0:
+                data = data[:nul]
+            return data.decode("ascii", errors="replace")
+    finally:
+        if end is not None:
+            end()
+
+
 def open_ft601(libname, wait=False):
     """Open the FT601. The first attempt exits if it is absent.
 
@@ -3253,14 +3298,22 @@ def main():
     parser.add_argument("--relay", metavar="PORT",
                         help="TCP port for raw FT601 relay, e.g. 28475. Binds 0.0.0.0, or ADDR:PORT")
     parser.add_argument("--probe", action="store_true",
-                        help="Print pcileech or nvme for the loaded gateware, then exit")
+                        help="Print pcileech or nvme for the loaded gateware, "
+                             "plus the NVMe build version when the firmware "
+                             "supports it, then exit")
     parser.add_argument("--reload", action="store_true",
                         help="send OP_RELOAD and exit")
     args = parser.parse_args()
     if args.probe:
         dev = open_ft601(args.lib, wait=False)
         try:
-            print(probe_gateware(dev), flush=True)
+            kind = probe_gateware(dev)
+            if kind == "nvme":
+                version = query_gateware_version(dev)
+                if version:
+                    print(f"{kind} {version}", flush=True)
+                    return
+            print(kind, flush=True)
         finally:
             dev.close()
         return

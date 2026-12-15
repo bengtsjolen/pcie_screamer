@@ -19,15 +19,17 @@ from array import array
 
 from nvme_ft601_server import (BLOCK, HEADER, MAGIC, OP_DATA, OP_END, OP_ERROR,
                                only_filler,
-                               OP_HELLO, OP_READ, OP_REG, OP_REPLY, ST_OK, _on_wire,
+                               OP_HELLO, OP_READ, OP_REG, OP_REPLY, OP_VERSION,
+                               ST_OK, _on_wire,
                                ft601_config_reply, ft601_memory_reply, load_image,
                                logical_to_wire, memory_request, _bswap32,
                                _is_inactivity_arm,
                                open_image, pack_data, _put_payload,
                                relay_memory_ops, relay_payload, relay_trace_lines,
                                pack_hello, pack_reg, pack_replies, pack_tunnel,
-                               parse_header, pcileech_beats, pop_reply,
-                               register_frames, serve, swap_words, take_burst,
+                               pack_version, parse_header, pcileech_beats, pop_reply,
+                               query_gateware_version, register_frames, serve,
+                               swap_words, take_burst,
                                tlp_mrd, tlp_mwr, tunnel_read_dwords, _tlp_fields,
                                wire_to_words, DiskServer, RelayCollision, TunnelHub,
                                _offer_hello,
@@ -1079,6 +1081,100 @@ class ProbeTests(unittest.TestCase):
     def test_a_byte_swapped_magic_still_names_pcileech(self):
         dev = _ProbeDevice([[], [0x89AB0000]])
         self.assertEqual(probe_gateware(dev), "pcileech")
+
+
+def _pack_ascii_words(text):
+    """Big-endian ASCII groups of four, short final group left-shifted."""
+    raw = text.encode("ascii")
+    return [int.from_bytes(raw[i:i + 4].ljust(4, b"\x00"), "big")
+            for i in range(0, len(raw), 4)]
+
+
+class _VersionDevice:
+    """One IN transfer of pre-built reply words, then silence."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.written = []
+
+    def write(self, data, n=None):
+        self.written.append(bytes(data[:n] if n is not None else data))
+        return True
+
+    def read_words(self, timeout, link_swapped=True):
+        if not self.replies:
+            return []
+        return self.replies.pop(0)
+
+
+class VersionTests(unittest.TestCase):
+    def test_pack_version_header_fields(self):
+        magic, op, a, b = HEADER.unpack(pack_version(0x42))
+        self.assertEqual((magic, op, a, b), (MAGIC, OP_VERSION, 0x42, 0))
+        self.assertEqual(len(pack_version()), HEADER.size)
+
+    def test_query_gateware_version_decodes_the_reply(self):
+        version = "2026-12-15-a1497ff*"
+        payload = _pack_ascii_words(version)
+        reply = [MAGIC, OP_REPLY, 0x56455253, (ST_OK << 24) | len(payload)] + payload
+        dev = _VersionDevice([reply])
+        self.assertEqual(query_gateware_version(dev), version)
+        self.assertEqual(dev.written, [swap_words(pack_version(0x56455253))])
+
+    def test_query_gateware_version_returns_none_on_timeout(self):
+        dev = _VersionDevice([])
+        self.assertIsNone(query_gateware_version(dev, timeout=0.02))
+        self.assertEqual(dev.written, [swap_words(pack_version(0x56455253))])
+
+    def test_query_gateware_version_returns_none_on_bad_status(self):
+        dev = _VersionDevice([[MAGIC, OP_REPLY, 0x56455253, 1 << 24]])
+        self.assertIsNone(query_gateware_version(dev))
+
+    def test_query_gateware_version_ignores_other_cookies(self):
+        version = "2026-12-15-a1497ff*"
+        payload = _pack_ascii_words(version)
+        good = [MAGIC, OP_REPLY, 0x56455253, (ST_OK << 24) | len(payload)] + payload
+        dev = _VersionDevice([[MAGIC, OP_REPLY, 0xBADC0DE, 0], good])
+        self.assertEqual(query_gateware_version(dev), version)
+
+    def test_query_gateware_version_stops_at_the_first_nul(self):
+        payload = _pack_ascii_words("abcd") + [0x00000000] + _pack_ascii_words("junk")
+        dev = _VersionDevice([[MAGIC, OP_REPLY, 0x56455253,
+                               (ST_OK << 24) | len(payload)] + payload])
+        self.assertEqual(query_gateware_version(dev), "abcd")
+
+
+class VersionProbeCliTests(unittest.TestCase):
+    def _run_probe(self, kind, version):
+        dev = _QuietDevice()
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["nvme_ft601_server.py", "--probe"]), \
+                mock.patch("nvme_ft601_server.open_ft601", return_value=dev), \
+                mock.patch("nvme_ft601_server.probe_gateware", return_value=kind), \
+                mock.patch("nvme_ft601_server.query_gateware_version",
+                           return_value=version) as query, \
+                contextlib.redirect_stdout(out):
+            main()
+        return dev, query, out.getvalue()
+
+    def test_probe_prints_nvme_with_version(self):
+        version = "2026-12-15-a1497ff*"
+        dev, query, text = self._run_probe("nvme", version)
+        self.assertEqual(text.strip(), f"nvme {version}")
+        query.assert_called_once()
+        self.assertTrue(dev.closed)
+
+    def test_probe_prints_nvme_without_version(self):
+        dev, query, text = self._run_probe("nvme", None)
+        self.assertEqual(text.strip(), "nvme")
+        query.assert_called_once()
+        self.assertTrue(dev.closed)
+
+    def test_probe_prints_pcileech_and_does_not_query_version(self):
+        dev, query, text = self._run_probe("pcileech", None)
+        self.assertEqual(text.strip(), "pcileech")
+        query.assert_not_called()
+        self.assertTrue(dev.closed)
 
 
 class RelayTests(unittest.TestCase):

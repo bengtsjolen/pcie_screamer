@@ -36,6 +36,13 @@
 /* #define NVME_CONSOLE   1 */  /* UART console/debug prints (off: space-critical) */
 /* #define NVME_PROFILING 1 */  /* profiling -> idbuf for nvme_fpga_stat.py (off) */
 
+/* Build version string, answered by the FT601 VERSION opcode. Supplied by the
+ * Makefile as -DBUILD_VERSION='"YYYY-MM-DD-<7hex>[*]"'; the fallback keeps a
+ * Makefile-less build compiling. */
+#ifndef BUILD_VERSION
+#define BUILD_VERSION "unknown"
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* NVMe controller register block (BAR0 target SRAM).                        */
 /* ------------------------------------------------------------------------- */
@@ -481,6 +488,10 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
  *                    pushes one reply word. The answer is opcode 7.
  *   opcode 10 RELOAD  IPROG-reloads the FPGA from SPI. The frame carries no
  *                    payload; the CPU does not come back.
+ *   opcode 11 VERSION a = cookie, no payload (host → FPGA). Answered with
+ *                    opcode 7 REPLY (status 0): the build version string
+ *                    (BUILD_VERSION, e.g. "2026-12-15-a1497ff*") packed
+ *                    big-endian, 4 ASCII bytes per dword, at most 8 dwords.
  * One request is outstanding at a time. With no HELLO yet, callers fail
  * immediately so boot (server not running) does not wait out the admin timeout.
  */
@@ -494,6 +505,7 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 #define FT_OP_STREAM 8u
 #define FT_OP_REG    9u
 #define FT_OP_RELOAD 10u
+#define FT_OP_VERSION 11u
 #define FT_RX_VALID (1u << 1)
 #define FT_TX_READY (1u << 0)
 
@@ -538,6 +550,31 @@ static void ft_send_reply(uint32_t cookie, uint32_t status, uint32_t n, const ui
 	ft_send_word((status << 24) | (n & 0x00ffffffu));
 	while (n--)
 		ft_send_word(*words++);
+}
+
+/* VERSION: reply with the compile-time build string, 4 ASCII bytes per dword
+ * (first char in bits 31:24). A short final group is left-shifted, low bytes
+ * zero. At most 32 chars / 8 dwords. */
+static void ft_version(uint32_t cookie)
+{
+	uint32_t words[8];
+	const char *s = BUILD_VERSION;
+	unsigned n = 0;
+	unsigned i;
+
+	while (s[n] && n < 32)
+		n++;
+	for (i = 0; i < 8; i++) {
+		uint32_t w = 0;
+		unsigned base = i * 4;
+
+		if (base + 0 < n) w |= (uint32_t)(uint8_t)s[base + 0] << 24;
+		if (base + 1 < n) w |= (uint32_t)(uint8_t)s[base + 1] << 16;
+		if (base + 2 < n) w |= (uint32_t)(uint8_t)s[base + 2] << 8;
+		if (base + 3 < n) w |= (uint32_t)(uint8_t)s[base + 3];
+		words[i] = w;
+	}
+	ft_send_reply(cookie, 0, (n + 3) / 4, words);
 }
 
 /* PCILeech core and config registers. The layout matches the FT601 command
@@ -687,6 +724,8 @@ static void ft_poll(void)
 		ft_recv_word(&sink);
 	} else if (op == FT_OP_REG) {
 		ft_reg(blocks, bsize);
+	} else if (op == FT_OP_VERSION) {
+		ft_version(blocks);
 	} else if (op == FT_OP_RELOAD) {
 		/* IPROG resets the CPU; there is no reply to send. */
 		fpga_reload();

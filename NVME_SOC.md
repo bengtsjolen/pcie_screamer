@@ -394,6 +394,25 @@ packet it was in, and completes the commands with Data Transfer Error. Linux
 retries that status up to five times, so an application sees a slow read and
 no error.
 
+### Gateware version query
+
+`software/nvme_ft601_server.py --probe` prints which image is loaded and, for
+the NVMe firmware, its build version: `nvme 2026-12-15-a1497ff*` on firmware
+that supports opcode 11, or just `nvme` on an older image. PCILeech builds
+print `pcileech` and are not queried. The version string is
+`YYYY-MM-DD-<7-hex-git-hash>`, the date in UTC, with a trailing `*` when the
+build was dirty (tracked files only — untracked files are ignored, since this
+tree carries many unrelated ones).
+
+The string comes from the firmware Makefile (`software/soc_nvme/Makefile`),
+which computes `BUILD_VERSION` from `BUILD_DATE` (`date -u +%Y-%m-%d`),
+`BUILD_HASH` (`git rev-parse --short=7 HEAD`) and a dirty marker from
+`git status --porcelain --untracked-files=no`. All three are overridable with
+`?=`, so a build can be reproduced or pinned. On the wire the query is a
+4-word header `[magic, 11, cookie, 0]`; the firmware answers with an opcode-7
+reply (status 0) whose payload words pack the ASCII string big-endian, four
+bytes per dword, at most 32 characters.
+
 ### Bring-up on a host that is also the USB host
 
 On the test machine the server and the NVMe driver run on the same host.
