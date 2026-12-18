@@ -511,6 +511,11 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 
 static uint32_t disk_blocks;
 
+/* Debug counters, exposed on the spare PCILeech core registers (see reg_get)
+ * so a wedged unit can be inspected without the (usually off) UART console. */
+static uint32_t hello_count;      /* HELLO frames the CPU consumed */
+static uint32_t shutdown_count;   /* times the CPU saw CC.SHN set  */
+
 /* The next word, if one is waiting. */
 static int ft_take_word(uint32_t *word)
 {
@@ -582,6 +587,10 @@ static void ft_version(uint32_t cookie)
  * produces one logical word: address in the high half, value in the low. */
 static uint16_t reg_rw[15];
 
+/* Live controller state for the debug readout below. Defined after the
+ * controller/queue state it reads (further down the file). */
+static uint16_t nvme_dbg_flags(void);
+
 static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 {
 	unsigned word = (hi >> 17) & 0xffu;
@@ -602,9 +611,19 @@ static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 		if (word < 15) return reg_rw[word];
 		return 0;
 	}
+	/* Core read-only registers. Words 0/4/5 are the PCILeech 4.14 identity
+	 * (magic, version, device id) and must not change. The spare words 1-3
+	 * and 6-7 carry live debug state so a wedged unit can be read back with
+	 * a REG frame: read core word N by sending (lo=0, hi=0x1377|(N<<17));
+	 * the reply dword's low 16 bits are the value below. */
 	if (word == 0) return 0xab89;
+	if (word == 1) return nvme_dbg_flags();
+	if (word == 2) return (uint16_t)(NVME_REG(REG_CC) & 0xffffu);
+	if (word == 3) return (uint16_t)(NVME_REG(REG_CSTS) & 0xffffu);
 	if (word == 4) return 0x040e;
 	if (word == 5) return 0x0500;
+	if (word == 6) return (uint16_t)(hello_count & 0xffffu);
+	if (word == 7) return (uint16_t)(shutdown_count & 0xffffu);
 	return 0;
 }
 
@@ -701,6 +720,8 @@ static void ft_poll(void)
 	}
 	if (op == FT_OP_HELLO && bsize == BLOCK_SIZE && blocks != 0) {
 		disk_blocks = blocks;
+		if (hello_count != 0xffffffffu)
+			hello_count++;
 #ifdef NVME_CONSOLE
 		uart_puts("ft601: blk=0x");
 		put_hex(blocks, 8);
@@ -956,6 +977,27 @@ static struct nvme_queue asq, acq;     /* admin submission / completion */
 static struct nvme_queue iosq, iocq;   /* IO submission / completion    */
 static int io_sq_ready, io_cq_ready;
 static int enabled;
+static int shn_seen;                   /* a shutdown was seen, not yet re-enabled */
+
+/* Live controller state for the spare PCILeech core register 1 (reg_get).
+ * Bit 1 is the wedge discriminator: it stays set while a shutdown is in
+ * progress or was never recovered from after a host reboot. Only built for
+ * the FT601 backend (reg_get is too). */
+#ifdef DISK_BACKEND_FT601
+static uint16_t nvme_dbg_flags(void)
+{
+	uint16_t f = 0;
+
+	if (enabled)                       f |= 1u << 0;
+	if (shn_seen)                      f |= 1u << 1;
+	if (io_sq_ready)                   f |= 1u << 2;
+	if (io_cq_ready)                   f |= 1u << 3;
+	if (disk_blocks != 0)              f |= 1u << 4;
+	if (pcie_phy_link_status_read())   f |= 1u << 5;
+	if (burst_trusted())               f |= 1u << 6;
+	return f;
+}
+#endif
 
 static uint32_t sqe[16];               /* current submission entry */
 
@@ -1773,41 +1815,75 @@ int main(void)
 	for (;;) {
 		uint32_t cc  = NVME_REG(REG_CC);
 		uint32_t en  = cc & CC_EN;
+		uint32_t shn = cc & CC_SHN_MASK;
 
 #ifdef DISK_BACKEND_FT601
-		/* Keep reading the USB FIFO while the controller is disabled,
-		 * and while it is enabled, so a HELLO or a register check is
-		 * still consumed. The one skip is shutdown: a read must not
-		 * start once the host has asked the controller to stop. */
-		if (!enabled || !(cc & CC_SHN_MASK))
-			ft_poll();
+		/* Consume the USB FIFO on every pass, shutdown included. HELLO,
+		 * REG, VERSION and RELOAD are control frames the server must be
+		 * able to send at any time; a clean shutdown that is never
+		 * followed by a reset would otherwise leave them unread forever,
+		 * starving the server ("ft601 reply timed out") and filling the
+		 * RX FIFO. ft_poll() never starts a PCIe read -- TUNNEL/STREAM
+		 * are taken by the gateware before they reach the CPU -- so
+		 * polling here cannot violate a shutdown in progress. */
+		ft_poll();
 #endif
 
-		if (en && !enabled) {
+		if (shn) {
+			/* Host asked us to stop: report shutdown complete, and do
+			 * not service the queues or start DMA (a read started here
+			 * would delay SHST past the driver's wait). */
 #ifdef DISK_BACKEND_FT601
-			/* No HELLO yet. Leave CSTS.RDY clear and do not touch the
-			 * admin queue. Linux waits (CAP.TO+1)*500 ms, then gives up
-			 * without submitting Identify, so a boot with no server
-			 * cannot sit in the 60 s admin timeout and cannot leak a
-			 * requester tag. Polling the USB FIFO is what lets a HELLO
-			 * that is already queued enable us inside that window. */
-			if (namespace_blocks() != 0)
-				controller_enable();
+			if (!shn_seen && shutdown_count != 0xffffffffu)
+				shutdown_count++;
+#endif
+			shn_seen = 1;
+			/* EN may be dropped while SHN is still set; finish the disable
+			 * before reporting SHST (matches the original ordering). */
+			if (!en && enabled)
+				controller_disable();
+			{
+				uint32_t csts = NVME_REG(REG_CSTS);
+				NVME_REG(REG_CSTS) = (csts & ~0xcu) | CSTS_SHST_COMPLETE;
+			}
+		} else {
+			/* Shutdown was cleared. A clean shutdown leaves CC.EN set
+			 * with CC.SHN set; a host reboot that does not reset this
+			 * FPGA (the SRAM CC/CSTS and this CPU's state persist) can
+			 * then write CC with EN still set and SHN clear. EN never
+			 * fell, so controller_enable() -- which re-reads AQA/ASQ/
+			 * ACQ and resets the queues -- never ran again and the
+			 * admin queue still pointed at the previous boot's host
+			 * memory: the 60 s QID-0 timeout and "Identify Controller
+			 * failed". Drop to not-ready so the normal enable path
+			 * below re-reads the queues. */
+			if (shn_seen) {
+				shn_seen = 0;
+				if (enabled)
+					controller_disable();
+			}
+
+			if (en && !enabled) {
+#ifdef DISK_BACKEND_FT601
+				/* No HELLO yet. Leave CSTS.RDY clear and do not touch the
+				 * admin queue. Linux waits (CAP.TO+1)*500 ms, then gives up
+				 * without submitting Identify, so a boot with no server
+				 * cannot sit in the 60 s admin timeout and cannot leak a
+				 * requester tag. Polling the USB FIFO is what lets a HELLO
+				 * that is already queued enable us inside that window. */
+				if (namespace_blocks() != 0)
+					controller_enable();
 #else
-			controller_enable();
+				controller_enable();
 #endif
-		} else if (!en && enabled)
-			controller_disable();
+			} else if (!en && enabled)
+				controller_disable();
 
-		if (cc & CC_SHN_MASK) {
-			uint32_t csts = NVME_REG(REG_CSTS);
-			NVME_REG(REG_CSTS) = (csts & ~0xcu) | CSTS_SHST_COMPLETE;
-		} else if (enabled) {
-			/* Skip the queues once shutdown is requested. A DMA
-			 * started here would delay SHST past the driver's wait. */
-			service_admin_sq();
-			if (io_sq_ready && io_cq_ready)
-				service_io_sq();
+			if (enabled) {
+				service_admin_sq();
+				if (io_sq_ready && io_cq_ready)
+					service_io_sq();
+			}
 		}
 
 #ifdef NVME_CONSOLE
