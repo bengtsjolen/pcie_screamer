@@ -512,9 +512,14 @@ static int host_write(uint64_t addr, const uint32_t *src, unsigned ndw)
 static uint32_t disk_blocks;
 
 /* Debug counters, exposed on the spare PCILeech core registers (see reg_get)
- * so a wedged unit can be inspected without the (usually off) UART console. */
-static uint32_t hello_count;      /* HELLO frames the CPU consumed */
-static uint32_t shutdown_count;   /* times the CPU saw CC.SHN set  */
+ * so a wedged unit can be inspected without the (usually off) UART console.
+ * Plain uint32 wraps; reg_get reads the low 16 bits. */
+static uint32_t hello_count;      /* HELLO frames the CPU consumed       */
+static uint32_t shutdown_count;   /* times the CPU saw CC.SHN set        */
+static uint32_t admin_cmd_count;  /* admin commands fetched/decoded      */
+static uint32_t admin_cqe_count;  /* admin completions posted            */
+static uint32_t enable_count;     /* controller_enable() calls           */
+static uint32_t disable_count;    /* controller_disable() calls          */
 
 /* The next word, if one is waiting. */
 static int ft_take_word(uint32_t *word)
@@ -590,6 +595,7 @@ static uint16_t reg_rw[15];
 /* Live controller state for the debug readout below. Defined after the
  * controller/queue state it reads (further down the file). */
 static uint16_t nvme_dbg_flags(void);
+static uint16_t nvme_dbg_pos(int want_acq);   /* 0 -> asq.pos, 1 -> acq.pos */
 
 static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 {
@@ -613,9 +619,23 @@ static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 	}
 	/* Core read-only registers. Words 0/4/5 are the PCILeech 4.14 identity
 	 * (magic, version, device id) and must not change. The spare words 1-3
-	 * and 6-7 carry live debug state so a wedged unit can be read back with
+	 * and 6-25 carry live debug state so a wedged unit can be read back with
 	 * a REG frame: read core word N by sending (lo=0, hi=0x1377|(N<<17));
-	 * the reply dword's low 16 bits are the value below. */
+	 * the reply dword's low 16 bits are the value below.
+	 *
+	 * Word map:
+	 *   0  magic 0xab89 (compat)
+	 *   1  flags (see nvme_dbg_flags)
+	 *   2  CC low16, 3 CSTS low16
+	 *   4  0x040e, 5 0x0500 (compat)
+	 *   6  HELLO count, 7 shutdown count
+	 *   8/9   AQA low16/high16 (asq/acq size-1, 12 bits each)
+	 *   10-13 ASQ_LO lo/hi, ASQ_HI lo/hi   (64-bit admin SQ base, raw)
+	 *   14-17 ACQ_LO lo/hi, ACQ_HI lo/hi   (64-bit admin CQ base, raw)
+	 *   18 asq.pos, 19 acq.pos
+	 *   20 SQ0TDBL (admin SQ doorbell), 21 CQ0HDBL (admin CQ doorbell)
+	 *   22 admin commands processed, 23 admin completions posted
+	 *   24 controller enable count, 25 controller disable count */
 	if (word == 0) return 0xab89;
 	if (word == 1) return nvme_dbg_flags();
 	if (word == 2) return (uint16_t)(NVME_REG(REG_CC) & 0xffffu);
@@ -624,6 +644,24 @@ static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 	if (word == 5) return 0x0500;
 	if (word == 6) return (uint16_t)(hello_count & 0xffffu);
 	if (word == 7) return (uint16_t)(shutdown_count & 0xffffu);
+	if (word == 8) return (uint16_t)(NVME_REG(REG_AQA) & 0xffffu);
+	if (word == 9) return (uint16_t)(NVME_REG(REG_AQA) >> 16);
+	if (word == 10) return (uint16_t)(NVME_REG(REG_ASQ_LO) & 0xffffu);
+	if (word == 11) return (uint16_t)(NVME_REG(REG_ASQ_LO) >> 16);
+	if (word == 12) return (uint16_t)(NVME_REG(REG_ASQ_HI) & 0xffffu);
+	if (word == 13) return (uint16_t)(NVME_REG(REG_ASQ_HI) >> 16);
+	if (word == 14) return (uint16_t)(NVME_REG(REG_ACQ_LO) & 0xffffu);
+	if (word == 15) return (uint16_t)(NVME_REG(REG_ACQ_LO) >> 16);
+	if (word == 16) return (uint16_t)(NVME_REG(REG_ACQ_HI) & 0xffffu);
+	if (word == 17) return (uint16_t)(NVME_REG(REG_ACQ_HI) >> 16);
+	if (word == 18) return nvme_dbg_pos(0);
+	if (word == 19) return nvme_dbg_pos(1);
+	if (word == 20) return (uint16_t)(NVME_REG(REG_SQ0TDBL) & 0xffffu);
+	if (word == 21) return (uint16_t)(NVME_REG(REG_CQ0HDBL) & 0xffffu);
+	if (word == 22) return (uint16_t)(admin_cmd_count & 0xffffu);
+	if (word == 23) return (uint16_t)(admin_cqe_count & 0xffffu);
+	if (word == 24) return (uint16_t)(enable_count & 0xffffu);
+	if (word == 25) return (uint16_t)(disable_count & 0xffffu);
 	return 0;
 }
 
@@ -996,6 +1034,11 @@ static uint16_t nvme_dbg_flags(void)
 	if (pcie_phy_link_status_read())   f |= 1u << 5;
 	if (burst_trusted())               f |= 1u << 6;
 	return f;
+}
+
+static uint16_t nvme_dbg_pos(int want_acq)
+{
+	return want_acq ? (uint16_t)acq.pos : (uint16_t)asq.pos;
 }
 #endif
 
@@ -1451,8 +1494,12 @@ static void process_admin(void)
 		break;
 	}
 
-	if (post && !ctrl_stopping())
+	if (post && !ctrl_stopping()) {
+#ifdef DISK_BACKEND_FT601
+		admin_cqe_count++;
+#endif
 		post_cqe(&acq, REG_CQ0HDBL, 0, asq.pos, cid, result, status);
+	}
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1578,6 +1625,9 @@ static void service_admin_sq(void)
 		if (asq.pos >= asq.size)
 			asq.pos = 0;
 		process_admin();
+#ifdef DISK_BACKEND_FT601
+		admin_cmd_count++;
+#endif
 		tail = (uint16_t)(NVME_REG(REG_SQ0TDBL) & 0xffff);
 	}
 }
@@ -1754,6 +1804,9 @@ static void controller_enable(void)
 
 	NVME_REG(REG_CSTS) = CSTS_RDY;
 	enabled = 1;
+#ifdef DISK_BACKEND_FT601
+	enable_count++;
+#endif
 #ifdef NVME_CONSOLE
 	uart_puts("nvme: on, aq=");
 	put_hex(asq.size, 4);
@@ -1777,6 +1830,9 @@ static void controller_disable(void)
 	NVME_REG(REG_CSTS) = 0;
 	enabled = 0;
 	io_sq_ready = io_cq_ready = 0;
+#ifdef DISK_BACKEND_FT601
+	disable_count++;
+#endif
 #ifdef NVME_CONSOLE
 	uart_puts("nvme: off\r\n");
 #endif
