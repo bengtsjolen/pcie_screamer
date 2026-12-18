@@ -517,9 +517,12 @@ static uint32_t disk_blocks;
 static uint32_t hello_count;      /* HELLO frames the CPU consumed       */
 static uint32_t shutdown_count;   /* times the CPU saw CC.SHN set        */
 static uint32_t admin_cmd_count;  /* admin commands fetched/decoded      */
-static uint32_t admin_cqe_count;  /* admin completions posted            */
+static uint32_t admin_cqe_count;  /* admin completions posted+visible    */
 static uint32_t enable_count;     /* controller_enable() calls           */
 static uint32_t disable_count;    /* controller_disable() calls          */
+static uint32_t cqe_write_fail_count;   /* CQE host_write failures       */
+static uint32_t cqe_visible_fail_count; /* CQE readback never matched    */
+static uint32_t msi_send_count;         /* MSI asserted (admin path)     */
 
 /* The next word, if one is waiting. */
 static int ft_take_word(uint32_t *word)
@@ -634,8 +637,9 @@ static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 	 *   14-17 ACQ_LO lo/hi, ACQ_HI lo/hi   (64-bit admin CQ base, raw)
 	 *   18 asq.pos, 19 acq.pos
 	 *   20 SQ0TDBL (admin SQ doorbell), 21 CQ0HDBL (admin CQ doorbell)
-	 *   22 admin commands processed, 23 admin completions posted
-	 *   24 controller enable count, 25 controller disable count */
+	 *   22 admin commands processed, 23 admin completions posted+visible
+	 *   24 controller enable count, 25 controller disable count
+	 *   26 CQE write failures, 27 CQE readback failures, 28 MSI sends */
 	if (word == 0) return 0xab89;
 	if (word == 1) return nvme_dbg_flags();
 	if (word == 2) return (uint16_t)(NVME_REG(REG_CC) & 0xffffu);
@@ -662,6 +666,9 @@ static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 	if (word == 23) return (uint16_t)(admin_cqe_count & 0xffffu);
 	if (word == 24) return (uint16_t)(enable_count & 0xffffu);
 	if (word == 25) return (uint16_t)(disable_count & 0xffffu);
+	if (word == 26) return (uint16_t)(cqe_write_fail_count & 0xffffu);
+	if (word == 27) return (uint16_t)(cqe_visible_fail_count & 0xffffu);
+	if (word == 28) return (uint16_t)(msi_send_count & 0xffffu);
 	return 0;
 }
 
@@ -1048,11 +1055,16 @@ static uint32_t sqe[16];               /* current submission entry */
 /* Completion posting.                                                       */
 /* ------------------------------------------------------------------------- */
 
+/* Bound on the readback barrier in post_cqe (see below). */
+#define CQE_RB_TRIES 4u
+
 static int post_cqe_nowait(struct nvme_queue *cq, uint16_t head_dbl_off,
 			 uint16_t sqid, uint16_t sqhd, uint16_t cid,
-			 uint32_t result, uint32_t status)
+			 uint32_t result, uint32_t status,
+			 uint32_t cqe_out[4], uint64_t *addr_out)
 {
 	uint32_t cqe[4];
+	uint64_t addr;
 
 	/* Avoid overrunning completions the host has not yet consumed.
 	 * Leave if the host is shutting us down: this wait is otherwise
@@ -1072,37 +1084,88 @@ static int post_cqe_nowait(struct nvme_queue *cq, uint16_t head_dbl_off,
 	cqe[1] = 0;
 	cqe[2] = (uint32_t)sqhd | ((uint32_t)sqid << 16);
 	cqe[3] = (uint32_t)cid | ((uint32_t)cq->phase << 16) | ((status & 0x7ff) << 17);
+	addr = cq->base + (uint32_t)cq->pos * 16;
 
 	/* One retry: the first write may have spent itself resetting a leaked tag. */
-	if (host_write(cq->base + (uint32_t)cq->pos * 16, cqe, 4) &&
-	    host_write(cq->base + (uint32_t)cq->pos * 16, cqe, 4))
+	if (host_write(addr, cqe, 4) && host_write(addr, cqe, 4)) {
+#ifdef DISK_BACKEND_FT601
+		cqe_write_fail_count++;
+#endif
 		return -1;
+	}
 
 	cq->pos++;
 	if (cq->pos >= cq->size) {
 		cq->pos = 0;
 		cq->phase ^= 1;
 	}
+	if (cqe_out) {
+		cqe_out[0] = cqe[0];
+		cqe_out[1] = cqe[1];
+		cqe_out[2] = cqe[2];
+		cqe_out[3] = cqe[3];
+	}
+	if (addr_out)
+		*addr_out = addr;
 	return 0;
 }
 
 /* cfg_interrupt is not ordered with the posted MWr of the CQE. The driver
  * polls the CQ on MSI; if the phase bit is not visible yet it drops the
- * interrupt and waits for the block-layer timeout. */
+ * interrupt and waits for the block-layer timeout. post_cqe() closes that
+ * race with a readback barrier before it calls this, so the MSI can fire
+ * immediately. */
 static void cqe_irq(void)
 {
-	delay(2000, 450);
 	nvme_irq_send_write(1);
 }
 
+/* Post one completion and confirm it is visible in host memory before the
+ * MSI. The readback (a non-posted read of the exact CQE address) completes
+ * only after the posted write has reached host memory, so once the four
+ * words match, the host is guaranteed to see them on the interrupt. */
 static int post_cqe(struct nvme_queue *cq, uint16_t head_dbl_off,
 		    uint16_t sqid, uint16_t sqhd, uint16_t cid,
 		    uint32_t result, uint32_t status)
 {
-	if (post_cqe_nowait(cq, head_dbl_off, sqid, sqhd, cid, result, status))
+	uint32_t cqe[4];
+	uint64_t addr;
+	unsigned tries;
+
+	if (post_cqe_nowait(cq, head_dbl_off, sqid, sqhd, cid, result, status,
+			    cqe, &addr))
 		return -1;
+
+	for (tries = 0; tries < CQE_RB_TRIES; tries++) {
+		uint32_t got[4];
+
+		if (!host_read_raw(addr, got, 4, 0) &&
+		    got[0] == cqe[0] && got[1] == cqe[1] &&
+		    got[2] == cqe[2] && got[3] == cqe[3]) {
+			cqe_irq();
+#ifdef DISK_BACKEND_FT601
+			msi_send_count++;
+#endif
+			return 0;
+		}
+		if (ctrl_stopping())
+			return -1;
+		delay(200, 50);
+	}
+
+	/* Not visible within the bound. The write itself reported done, so the
+	 * entry is almost certainly in flight; a readback miss here is usually
+	 * the read failing, not the write. Assert the MSI anyway (best effort)
+	 * and report the verification failure so the caller does not count it
+	 * as a confirmed completion. */
+#ifdef DISK_BACKEND_FT601
+	cqe_visible_fail_count++;
+#endif
 	cqe_irq();
-	return 0;
+#ifdef DISK_BACKEND_FT601
+	msi_send_count++;
+#endif
+	return -1;
 }
 
 #ifdef DISK_BACKEND_FT601
@@ -1113,7 +1176,8 @@ static int post_cqe_deferred(struct nvme_queue *cq, uint16_t head_dbl_off,
 			     uint16_t sqid, uint16_t sqhd, uint16_t cid,
 			     uint32_t result, uint32_t status)
 {
-	if (post_cqe_nowait(cq, head_dbl_off, sqid, sqhd, cid, result, status))
+	if (post_cqe_nowait(cq, head_dbl_off, sqid, sqhd, cid, result, status,
+			    NULL, NULL))
 		return -1;
 	nvme_irq_defer_write(1);
 	return 0;
@@ -1496,9 +1560,11 @@ static void process_admin(void)
 
 	if (post && !ctrl_stopping()) {
 #ifdef DISK_BACKEND_FT601
-		admin_cqe_count++;
-#endif
+		if (!post_cqe(&acq, REG_CQ0HDBL, 0, asq.pos, cid, result, status))
+			admin_cqe_count++;
+#else
 		post_cqe(&acq, REG_CQ0HDBL, 0, asq.pos, cid, result, status);
+#endif
 	}
 }
 
