@@ -1214,6 +1214,8 @@ class _Ft601:
             timeout = min(timeout, 50)
         buf = ctypes.create_string_buffer(16384)
         got = self._xfer("FT_ReadPipe", PIPE_IN, buf)
+        self.last_read_rc = 0 if got else None
+        self.last_read_got = len(got)
         return wire_to_words(got[:len(got) - (len(got) % 4)], link_swapped)
 
     def close(self):
@@ -1346,6 +1348,8 @@ class _LibusbFt601:
         lib.libusb_claim_interface.restype = ctypes.c_int
         lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.libusb_release_interface.restype = ctypes.c_int
+        lib.libusb_reset_device.argtypes = [ctypes.c_void_p]
+        lib.libusb_reset_device.restype = ctypes.c_int
         lib.libusb_bulk_transfer.argtypes = [
             ctypes.c_void_p, ctypes.c_uint8, ctypes.c_void_p,
             ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
@@ -1401,13 +1405,79 @@ class _LibusbFt601:
         if not self._arm_in():
             return []
         rc, got = self._bulk(self.EP_IN, self._in, len(self._in), timeout)
+        self.last_read_rc = rc
+        self.last_read_got = got
         if rc == self.ERROR_TIMEOUT or got < 4:
             # A timed-out read leaves the IN session armed, and the chip
             # then refuses OUT. Close it before the caller writes.
             self._abort_in()
             return []
-        return wire_to_words(ctypes.string_at(self._in, got - (got % 4)),
-                             link_swapped)
+        got -= got % 4
+        if got == len(self._in):
+            # A full buffer does not end the IN session (only a short packet
+            # does). Remember that so end_read()/the next call can abort it;
+            # otherwise the chip refuses the next OUT.
+            self._in_open = True
+            self._in_left = max(1, self.SESSION_LEN - got)
+        return wire_to_words(ctypes.string_at(self._in, got), link_swapped)
+
+    def abort_read(self):
+        """Unconditionally abort the IN session before a probe OUT.
+
+        A short packet can leave our ``_in_open`` bookkeeping false while the
+        chip still refuses OUT, so probing cannot rely on ``end_read`` alone.
+        """
+        self._cancel_primed()
+        self._in_open = False
+        self._in_left = 0
+        self._abort_in()
+
+    def reset_device(self):
+        """Reset the FT601 through libusb so a wedged endpoint clears."""
+        self._cancel_primed()
+        self._in_open = False
+        self._in_left = 0
+        rc = self.lib.libusb_reset_device(self.handle)
+        return rc == 0
+
+    def probe_write(self, data):
+        """Write one probe command after aborting IN; fail fast, no 20 s loop."""
+        self.abort_read()
+        blob = bytes(data)
+        buf = ctypes.create_string_buffer(blob, len(blob))
+        rc, sent = self._bulk(self.EP_OUT, buf, len(blob), 1000)
+        if rc or sent != len(blob):
+            self.abort_read()
+            return False
+        return True
+
+    def probe_read_words(self, timeout, link_swapped=True):
+        """Read during gateware probing, keeping the IN session open.
+
+        Idle filler fills whole transfers and a new read_words() call would
+        abort and re-arm the session between them, dropping a late reply.
+        Continue the same session across full chunks and only abort on a real
+        timeout.
+        """
+        if not self._in_open:
+            if not self._session(1, self.SESSION_LEN):
+                return []
+            self._in_open = True
+            self._in_left = self.SESSION_LEN
+        n = min(len(self._stream), self._in_left)
+        rc, got = self._bulk(self.EP_IN, self._stream, n, timeout)
+        self.last_read_rc = rc
+        self.last_read_got = got
+        if rc == self.ERROR_TIMEOUT or got < 4:
+            self._abort_in()
+            self._in_open = False
+            self._in_left = 0
+            return []
+        self._in_left -= got
+        if got < n or self._in_left <= 0:
+            self._in_open = False
+        return wire_to_words(
+            ctypes.string_at(self._stream, got - (got % 4)), link_swapped)
 
     def _pump(self, seconds):
         seconds = max(0.0, seconds)
@@ -2854,46 +2924,61 @@ def _sees_core_magic(words):
     return False
 
 
+def _probe_abort_read(dev):
+    abort = getattr(dev, "abort_read", None)
+    if abort is not None:
+        abort()
+        return
+    end = getattr(dev, "end_read", None)
+    if end is not None:
+        end()
+
+
+def _probe_write(dev, data):
+    write = getattr(dev, "probe_write", None)
+    if write is not None:
+        return write(data)
+    _probe_abort_read(dev)
+    return dev.write(data)
+
+
 def probe_gateware(dev, timeout=50):
     """Return ``pcileech`` or ``nvme`` for the gateware on this FT601.
 
+    ``timeout`` is in milliseconds, matching the FT601 read primitives.
     The IN session is closed before the command and again before returning,
     including when the NVMe image answers with idle pads. An armed IN session
     is what makes the chip refuse the next OUT.
     """
-    end = getattr(dev, "end_read", None)
     # Drop a reply already sitting in the pipe, then close that session so
-    # the command below is not stuck behind it.
-    dev.read_words(timeout)
-    if end is not None:
-        end()
-    if not dev.write(_CORE_READ):
-        if end is not None:
-            end()
+    # the command below is not stuck behind it. This is only a flush, so do
+    # not spend the whole probe timeout here on a quiet pipe.
+    flushed = dev.read_words(min(timeout, 50))
+    _probe_abort_read(dev)
+    if not _probe_write(dev, _CORE_READ):
+        _probe_abort_read(dev)
         raise RuntimeError("ft601 probe write failed")
+    read = getattr(dev, "probe_read_words", None) or dev.read_words
+    deadline = time.monotonic() + timeout / 1000.0
     try:
-        for _ in range(2):
-            if _sees_core_magic(dev.read_words(timeout)):
+        while True:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                break
+            words = read(max(1, remaining_ms))
+            if _sees_core_magic(words):
                 return "pcileech"
+            if not words:
+                time.sleep(0.002)
         return "nvme"
     finally:
-        if end is not None:
-            end()
+        _probe_abort_read(dev)
 
 
 def query_gateware_version(dev, timeout=1.0, cookie=0x56455253):
-    """Return the NVMe build-version string, or ``None``.
-
-    Asks firmware opcode 11 (VERSION) for the compile-time ``BUILD_VERSION``
-    string (e.g. ``2026-12-15-a1497ff*``), returned as an opcode-7 reply whose
-    payload dwords are big-endian groups of four ASCII bytes. The IN session is
-    closed before the command and again before returning. The caller owns the
-    device and closes it.
-    """
-    end = getattr(dev, "end_read", None)
-    if not dev.write(swap_words(pack_version(cookie))):
-        if end is not None:
-            end()
+    """Ask the NVMe gateware for its build version string, or None."""
+    if not _probe_write(dev, swap_words(pack_version(cookie))):
+        _probe_abort_read(dev)
         raise RuntimeError("ft601 version write failed")
     try:
         deadline = time.monotonic() + timeout
@@ -2902,7 +2987,8 @@ def query_gateware_version(dev, timeout=1.0, cookie=0x56455253):
             left_ms = int((deadline - time.monotonic()) * 1000)
             if left_ms <= 0:
                 return None
-            words.extend(dev.read_words(min(50, left_ms)))
+            chunk = dev.read_words(min(50, left_ms))
+            words.extend(chunk)
             reply = pop_reply(words)
             if reply is None:
                 continue
@@ -2917,8 +3003,7 @@ def query_gateware_version(dev, timeout=1.0, cookie=0x56455253):
                 data = data[:nul]
             return data.decode("ascii", errors="replace")
     finally:
-        if end is not None:
-            end()
+        _probe_abort_read(dev)
 
 
 class GatewareInfo(NamedTuple):
@@ -2934,17 +3019,16 @@ class GatewareInfo(NamedTuple):
     version: Optional[str]
 
 
-def probe_gateware_info(server=None, *, lib=None, timeout=50):
-    """Identify the gateware on the FT601 as a ``GatewareInfo``.
 
-    With a running ``DiskServer`` the answer is its cached startup query and no
-    second FT601 is opened (a running server is necessarily serving the NVMe
-    image). Otherwise the FT601 is opened, probed, and closed again. ``lib``
-    names the FT601 library; the default is the server's own when one is given,
-    else ``libftd3xx.so``. A missing chip exits like ``--probe`` does.
+def probe_gateware_info(server=None, *, lib=None, timeout=50):
+    """Probe the connected FT601 gateware kind and version.
+
+    ``timeout`` is the kind-probe read timeout in milliseconds; the separate
+    NVMe version query uses its own one-second deadline.
     """
     if server is not None and getattr(server, "running", False):
-        return GatewareInfo("nvme", getattr(server, "_version", None))
+        version = getattr(server, "_version", None)
+        return GatewareInfo("nvme", version)
     if lib is None:
         lib = getattr(server, "_lib", None) or "libftd3xx.so"
     dev = open_ft601(lib, wait=False)
@@ -2952,11 +3036,19 @@ def probe_gateware_info(server=None, *, lib=None, timeout=50):
         kind = probe_gateware(dev, timeout=timeout)
         version = None
         if kind == "nvme":
-            version = query_gateware_version(dev)
+            try:
+                version = query_gateware_version(dev)
+            except Exception:
+                version = None
         return GatewareInfo(kind, version)
     finally:
+        end = getattr(dev, "end_read", None)
+        if end is not None:
+            try:
+                end()
+            except Exception:
+                pass
         dev.close()
-
 
 def open_ft601(libname, wait=False):
     """Open the FT601. The first attempt exits if it is absent.
@@ -2982,17 +3074,55 @@ def open_ft601(libname, wait=False):
             time.sleep(0.5)
 
 
+def reload_gateware(lib="libftd3xx.so"):
+    """Open FT601, send OP_RELOAD after aborting IN, and close.
+
+    Returns True when the reload frame was accepted by EP_OUT.
+    """
+    dev = open_ft601(lib, wait=False)
+    try:
+        ok = _probe_write(dev, swap_words(pack_reload()))
+        return ok
+    finally:
+        _probe_abort_read(dev)
+        try:
+            dev.close()
+        except Exception:
+            pass
+
+
+def reset_ft601_usb():
+    """Reset the FT601 USB device through libusb, then close the handle."""
+    dev = _LibusbFt601()
+    try:
+        return dev.reset_device()
+    finally:
+        try:
+            dev.close()
+        except Exception:
+            pass
+
+
+def wait_for_ft601(lib="libftd3xx.so", timeout=5.0):
+    """Poll until the FT601 can be opened again after a USB reset."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            dev = open_ft601(lib, wait=False)
+            dev.close()
+            return True
+        except (SystemExit, OSError, Ft601Missing, Ft601Lost):
+            time.sleep(0.25)
+    return False
+
+
 def send_reload(lib):
     """Fire-and-forget RELOAD frame.
 
     An IPROG reload kills the FPGA CPU, so no REPLY can ever arrive and
     none is waited for: open, write the swapped header, close.
     """
-    dev = open_ft601(lib, wait=False)
-    try:
-        dev.write(swap_words(pack_reload()))
-    finally:
-        dev.close()
+    return reload_gateware(lib)
 
 
 _LIVE_SERVERS = set()
