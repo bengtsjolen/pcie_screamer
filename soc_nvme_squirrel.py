@@ -192,20 +192,40 @@ class SoCNVMeSquirrel(SoCCore):
         ] if backend == "ft601" else [])))
 
         # Endpoint (TLP depacketizer/packetizer + crossbar) ----------------------------------
-        self.submodules.pcie_endpoint = endpoint = LitePCIeEndpoint(
+        # The whole TLP datapath (depacketizer, packetizer, crossbar and its master-path
+        # tag/reorder controller) is synchronous to `sys` and is reset only by the SoC's
+        # one-shot `sys_rst`.  A host reboot / PERST# / hot reset / link drop does NOT
+        # assert `sys_rst`: the PCIe hard IP is reset and the pcie-domain CDC FIFOs are
+        # flushed, but any TLP that was mid-flight leaves the sys-domain dispatch latches
+        # (`stream.Dispatcher.sel_locked`, `stream.Status.ongoing`) and FSMs (depacketizer /
+        # packetizer / BAR0 Wishbone target) wedged, so later BAR0 reads get no completion
+        # (host sees all-ones -> nvme ENODEV).  Wrap the endpoint and the BAR0 bridge in
+        # ResetInserter and hold them in reset while the link is down, so a host reset
+        # clears the stale target state without reconfiguring the FPGA and without touching
+        # the CPU / FT601 / nvme_regs / PCIe config space.
+        self.submodules.pcie_endpoint = endpoint = ResetInserter()(LitePCIeEndpoint(
             pcie_phy,
             endianness           = "big",
             address_width        = endpoint_address_width,
             max_pending_requests = 4,
-        )
+        ))
 
         # BAR0 target -> NVMe register/doorbell SRAM -----------------------------------------
         self.add_ram("nvme_regs", NVME_REGS_BASE, NVME_REGS_SIZE,
                      contents=_nvme_regs_init(1 if backend == "ft601" else 32),
                      mode="rw")
-        self.submodules.pcie_bridge = LitePCIeWishboneBridge(
-            endpoint, base_address=NVME_REGS_BASE)
-        self.bus.add_master(name="pcie_mmio", master=self.pcie_bridge.wishbone)
+        self.submodules.pcie_bridge = pcie_bridge = ResetInserter()(LitePCIeWishboneBridge(
+            endpoint, base_address=NVME_REGS_BASE))
+        self.bus.add_master(name="pcie_mmio", master=pcie_bridge.wishbone)
+
+        # Link-down reset (sys domain): `_link_status.fields.status` is the hard IP's
+        # `user_lnk_up` resynchronized into `sys` (see S7PCIEPHY.add_resync).  Hold the
+        # endpoint and BAR0 bridge in reset whenever the link is down so the next link-up
+        # starts from a clean datapath.
+        self.comb += [
+            endpoint.reset.eq(~pcie_phy._link_status.fields.status),
+            pcie_bridge.reset.eq(~pcie_phy._link_status.fields.status),
+        ]
 
         # Host-memory DMA (CPU-driven) -------------------------------------------------------
         self.submodules.host_dma = host_dma = PCIeHostDMA(endpoint, depth=1024)
