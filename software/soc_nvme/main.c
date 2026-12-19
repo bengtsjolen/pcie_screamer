@@ -1868,6 +1868,15 @@ static void controller_enable(void)
 	acq.phase = 1;
 	io_sq_ready = io_cq_ready = 0;
 
+	/* Doorbells live in SRAM and survive host reboot/controller
+	 * re-enable.  Clear them before raising RDY so service_admin_sq()
+	 * cannot consume stale SQEs (e.g. a previous boot's tail) before
+	 * Linux programs and rings its new admin queue. */
+	NVME_REG(REG_SQ0TDBL) = 0;
+	NVME_REG(REG_CQ0HDBL) = 0;
+	NVME_REG(REG_SQ1TDBL) = 0;
+	NVME_REG(REG_CQ1HDBL) = 0;
+
 	NVME_REG(REG_CSTS) = CSTS_RDY;
 	enabled = 1;
 #ifdef DISK_BACKEND_FT601
@@ -1894,6 +1903,10 @@ static void controller_disable(void)
 #endif
 	delay(1000, 250);
 	NVME_REG(REG_CSTS) = 0;
+	NVME_REG(REG_SQ0TDBL) = 0;
+	NVME_REG(REG_CQ0HDBL) = 0;
+	NVME_REG(REG_SQ1TDBL) = 0;
+	NVME_REG(REG_CQ1HDBL) = 0;
 	enabled = 0;
 	io_sq_ready = io_cq_ready = 0;
 #ifdef DISK_BACKEND_FT601
