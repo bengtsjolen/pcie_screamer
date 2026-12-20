@@ -2793,7 +2793,7 @@ def _resume_disk(dev, hello):
     return _offer_hello(dev, hello, "relay closed")
 
 
-def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
+def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None, debug=None):
     """Answer disk reads until the FT601 drops or `stop` is set.
 
     `stop` is a threading.Event. The loop notices it between USB reads, so
@@ -2802,20 +2802,23 @@ def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
     `reload` is a threading.Event: when set, the loop sends one OP_RELOAD
     frame and clears it. No REPLY is ever read for it: the IPROG reset
     surfaces as Ft601Lost on the next USB op.
+    `debug` is a callable returning a pending `_ServeCall` (or None); it is
+    serviced at a safe idle point between disk bursts so callers can use the
+    live device without opening a second handle.
 
     With NVME_SERVE_PROFILE=1, one timing summary is printed when serving
     ends; when the variable is off nothing here constructs a profiler.
     """
     if not serve_profile_enabled():
         return _serve(dev, image, tunnel=tunnel, stop=stop, ready=ready,
-                      reload=reload)
+                      reload=reload, debug=debug)
     profile = ServeProfile()
     setter = getattr(image, "set_profiler", None)
     if setter is not None:
         setter(profile)
     try:
         return _serve(dev, image, tunnel=tunnel, stop=stop, ready=ready,
-                      reload=reload, profile=profile)
+                      reload=reload, debug=debug, profile=profile)
     finally:
         if setter is not None:
             setter(None)
@@ -2823,7 +2826,7 @@ def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
 
 
 def _serve(dev, image, tunnel=None, stop=None, ready=None, reload=None,
-           profile=None):
+           debug=None, profile=None):
     """Run the disk serve loop; `profile` is only set by opt-in profiling."""
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
@@ -2861,6 +2864,19 @@ def _serve(dev, image, tunnel=None, stop=None, ready=None, reload=None,
     while True:
         if _stopped(stop):
             return
+        # Service a pending serve-thread call (e.g. a debug-register read)
+        # before touching the disk pipe, so it never races a burst and its
+        # reply words never mix into `words`.
+        if debug is not None:
+            call = debug()
+            if call is not None:
+                try:
+                    call.result = call.fn(dev)
+                except BaseException as exc:
+                    call.error = exc
+                finally:
+                    call.done.set()
+                continue
         if reload is not None and reload.is_set():
             reload.clear()
             dev.write(swap_words(pack_reload()))
@@ -3281,6 +3297,23 @@ def _close_image(image):
         close()
 
 
+class _ServeCall:
+    """One call executed on the serve thread, which owns the FT601 device.
+
+    DiskServer.run_in_serve() drops one of these for the serve loop to pick up
+    at a safe idle point, so a caller (e.g. the debug-register dump) can use the
+    live device without opening a second libusb handle.
+    """
+
+    __slots__ = ("fn", "result", "error", "done")
+
+    def __init__(self, fn):
+        self.fn = fn
+        self.result = None
+        self.error = None
+        self.done = threading.Event()
+
+
 class DiskServer:
     """Disk server on a background thread.
 
@@ -3369,6 +3402,8 @@ class DiskServer:
         self._tunnel = None
         self._version = None
         self.error = None
+        self._serve_call = None
+        self._serve_call_lock = threading.Lock()
 
     @property
     def running(self):
@@ -3485,6 +3520,41 @@ class DiskServer:
         """
         return probe_gateware_info(self, timeout=timeout)
 
+    def run_in_serve(self, fn, timeout=1.0):
+        """Run ``fn(dev)`` on the serve thread, which owns the FT601 device.
+
+        Lets a caller use the live device (e.g. to read the firmware debug
+        registers) without opening a second libusb handle, which would fail
+        with libusb_claim_interface -6 while this server holds interface 0.
+        The serve loop services the call at a safe idle point, between disk
+        bursts, so normal serving is not disturbed and reply words never mix
+        into a pending burst.
+
+        Returns ``fn``'s result. Raises TimeoutError if the serve loop does not
+        service the call within ``timeout`` seconds (e.g. the server is
+        stopping), and re-raises ``fn``'s own exceptions.
+        """
+        with self._serve_call_lock:
+            if self._dev is None:
+                raise RuntimeError("disk server is not running")
+            call = _ServeCall(fn)
+            self._serve_call = call
+        if not call.done.wait(timeout):
+            with self._serve_call_lock:
+                if self._serve_call is call:
+                    self._serve_call = None
+            raise TimeoutError("serve-thread call was not serviced in time")
+        if call.error is not None:
+            raise call.error
+        return call.result
+
+    def _take_serve_call(self):
+        """Pop the pending serve-thread call, or None (passed to serve())."""
+        with self._serve_call_lock:
+            call = self._serve_call
+            self._serve_call = None
+            return call
+
     def _close_dev(self, dev):
         """The cleanup _run() has always done for the device it owned."""
         if dev is None:
@@ -3526,7 +3596,8 @@ class DiskServer:
             while True:
                 try:
                     serve(self._dev, self._image, self._tunnel, stop=self._stop,
-                          ready=self._ready, reload=self._reload)
+                          ready=self._ready, reload=self._reload,
+                          debug=self._take_serve_call)
                 except Ft601Lost as exc:
                     if self._stop.is_set() or not self._reload_armed:
                         self.error = exc
