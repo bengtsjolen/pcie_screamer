@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import struct
+import time
 from bisect import bisect_right
 
 BLOCK_SIZE = 4096
@@ -330,6 +331,7 @@ class SyntheticExt4:
         self._meta = {}
         self._runs = []
         self._run_starts = ()
+        self._profile = None
 
         _validate_label(label)
         self._label = label
@@ -767,6 +769,10 @@ class SyntheticExt4:
 
         self._meta = {block: bytes(data) for block, data in meta.items()}
 
+    def set_profiler(self, profiler):
+        """Attach an opt-in read profiler, or None to disable it."""
+        self._profile = profiler
+
     def read_into(self, out, n, start, nbytes):
         """Copy ``[start, start + nbytes)`` of the volume into ``out[n:n + nbytes]``.
 
@@ -778,6 +784,10 @@ class SyntheticExt4:
             raise IndexError("image range out of bounds")
         if n < 0 or n + nbytes > len(out):
             raise ValueError("output buffer too short")
+        profile = self._profile
+        if profile is not None:
+            self._read_into_profiled(out, n, start, nbytes, profile)
+            return
         pos = start
         end = start + nbytes
         out_pos = n
@@ -792,6 +802,51 @@ class SyntheticExt4:
             out[out_pos:out_pos + take] = data[block_off:block_off + take]
             pos += take
             out_pos += take
+
+    def _read_into_profiled(self, out, n, start, nbytes, profile):
+        pos = start
+        end = start + nbytes
+        out_pos = n
+        meta = self._meta
+        while pos < end:
+            block = pos // BLOCK_SIZE
+            block_off = pos % BLOCK_SIZE
+            data = meta.get(block)
+            if data is None:
+                data = self._data_block_profiled(block, profile)
+            else:
+                profile.note_meta_block()
+            take = min(BLOCK_SIZE - block_off, end - pos)
+            out[out_pos:out_pos + take] = data[block_off:block_off + take]
+            pos += take
+            out_pos += take
+
+    def _data_block_profiled(self, block, profile):
+        runs = self._runs
+        starts = self._run_starts
+        if not runs:
+            profile.note_zero_block()
+            return _ZERO_BLOCK
+        i = bisect_right(starts, block) - 1
+        if i < 0:
+            profile.note_zero_block()
+            return _ZERO_BLOCK
+        first, end_block, src_index, src_block_off = runs[i]
+        if block >= end_block:
+            profile.note_zero_block()
+            return _ZERO_BLOCK
+        source = self._sources[src_index]
+        byte_off = (src_block_off + (block - first)) * BLOCK_SIZE
+        remaining = source.size - byte_off
+        if remaining <= 0:
+            profile.note_zero_block()
+            return _ZERO_BLOCK
+        t0 = time.perf_counter()
+        data = os.pread(source.fd, min(BLOCK_SIZE, remaining), byte_off)
+        profile.note_pread(time.perf_counter() - t0, len(data))
+        if len(data) < BLOCK_SIZE:
+            data = data + bytes(BLOCK_SIZE - len(data))
+        return data
 
     def _data_block(self, block):
         """The 4096 bytes of a non-metadata block: from a data run, else zeros."""

@@ -1,0 +1,140 @@
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "software"))
+
+import nvme_ft601_server as server
+import synthetic_ext4 as synthetic
+
+
+class _BurstDevice:
+    TIMEOUT_MS = 20
+
+    def __init__(self, words):
+        self.words = list(words)
+        self.sent = False
+        self.stop = None
+        self.written = []
+
+    def read_words(self, timeout, link_swapped=True):
+        if self.sent:
+            return []
+        self.sent = True
+        return list(self.words)
+
+    def write(self, data, n=None):
+        self.written.append(bytes(data[:n] if n is not None else data))
+        if self.stop is not None:
+            self.stop.set()
+        return True
+
+
+class ServeProfileTests(unittest.TestCase):
+    def test_env_toggle_defaults_off_and_accepts_known_values(self):
+        for value in (None, "", "0", "false", "off", "no", "maybe"):
+            env = {} if value is None else {"NVME_SERVE_PROFILE": value}
+            self.assertFalse(server.serve_profile_enabled(env), value)
+        for value in ("1", "true", "TRUE", "on", " yes "):
+            self.assertTrue(
+                server.serve_profile_enabled({"NVME_SERVE_PROFILE": value}),
+                value)
+
+    def test_profile_aggregates_and_reports_useful_fields(self):
+        p = server.ServeProfile()
+        p.note_pack(0.010)
+        p.note_reads([(0, 1), (1, 8)])
+        p.note_pread(0.004, 4096)
+        p.note_meta_block()
+        p.note_zero_block()
+        p.note_wait(0.020)
+        p.note_write(0.005, 4608, 1)
+        p.note_turnaround(0.035)
+        text = p.report()
+        self.assertIn("serve profile:", text)
+        self.assertIn("duration=", text)
+        self.assertIn("MB/s=", text)
+        self.assertIn("bytes=4608", text)
+        self.assertIn("writes=1", text)
+        self.assertIn("bursts=1", text)
+        self.assertIn("reads=2", text)
+        self.assertIn("blocks=9", text)
+        self.assertIn("sizes=1:1,8:1", text)
+        self.assertIn("data_blocks=1", text)
+        self.assertIn("meta_blocks=1", text)
+        self.assertIn("zero_blocks=1", text)
+        self.assertIn("preads=1", text)
+        self.assertIn("pread_bytes=4096", text)
+        self.assertIn("pack=", text)
+        self.assertIn("pread=", text)
+        self.assertIn("write=", text)
+        self.assertIn("wait=", text)
+        self.assertIn("turnaround_avg=35.0ms", text)
+
+    def test_disabled_synthetic_read_does_not_call_timer(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "data.bin")
+            with open(path, "wb") as f:
+                f.write(bytes(range(256)) * 40)
+            img = synthetic.SyntheticExt4([path])
+            self.addCleanup(img.close)
+            out = bytearray(4096)
+            with mock.patch.object(synthetic.time, "perf_counter",
+                                   side_effect=AssertionError("timer called")):
+                img.read_into(out, 0, img._run_starts[0] * synthetic.BLOCK_SIZE,
+                              4096)
+            self.assertTrue(any(out))
+
+    def test_disabled_serve_prints_no_profile_and_does_not_construct_one(self):
+        stop = threading.Event()
+        stop.set()
+        out = io.StringIO()
+        with mock.patch.object(server, "_offer_hello", return_value=True), \
+                mock.patch.object(server, "ServeProfile",
+                                  side_effect=AssertionError("profile built")), \
+                mock.patch.dict(os.environ, {}, clear=False), \
+                contextlib.redirect_stdout(out):
+            os.environ.pop("NVME_SERVE_PROFILE", None)
+            server.serve(_BurstDevice([]), bytearray(), stop=stop)
+        self.assertNotIn("serve profile", out.getvalue())
+
+    def test_enabled_serve_reports_a_synthetic_burst(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "data.bin")
+            with open(path, "wb") as f:
+                f.write(bytes((i * 7) & 0xff for i in range(9000)))
+            img = synthetic.SyntheticExt4([path])
+            self.addCleanup(img.close)
+            data_block = img._run_starts[0]
+            lba = data_block * synthetic.BLOCK_SIZE // server.BLOCK
+            dev = _BurstDevice([server.MAGIC, server.OP_READ, lba, 1,
+                                server.MAGIC, server.OP_END, 1, 0])
+            stop = threading.Event()
+            dev.stop = stop
+            out = io.StringIO()
+            with mock.patch.object(server, "_offer_hello", return_value=True), \
+                    mock.patch.dict(os.environ, {"NVME_SERVE_PROFILE": "1"}), \
+                    contextlib.redirect_stdout(out):
+                server.serve(dev, img, stop=stop)
+            self.assertEqual(len(dev.written), 1)
+            self.assertEqual(len(dev.written[0]), server.HEADER.size + 512)
+            text = out.getvalue()
+            self.assertIn("serve profile:", text)
+            self.assertIn("writes=1", text)
+            self.assertIn("bytes=528", text)
+            self.assertIn("reads=1", text)
+            self.assertIn("sizes=1:1", text)
+            self.assertIn("data_blocks=1", text)
+            self.assertIn("preads=1", text)
+            self.assertIn("pread_bytes=4096", text)
+            self.assertIsNone(img._profile)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -172,6 +172,101 @@ STATS_IDLE = 0.5         # seconds of silence that end a run of writes
 STATS_MIN_WRITES = 16    # shorter runs are not worth a log line
 RECENT_WRITES = 8192     # reply transfers remembered for SIGUSR1, a few seconds
 
+SERVE_PROFILE_ENV = "NVME_SERVE_PROFILE"
+_TRUE_FLAGS = ("1", "true", "on", "yes")
+
+
+def serve_profile_enabled(env=None):
+    """True only when NVME_SERVE_PROFILE requests opt-in timing output."""
+    env = os.environ if env is None else env
+    return str(env.get(SERVE_PROFILE_ENV, "")).strip().lower() in _TRUE_FLAGS
+
+
+class ServeProfile:
+    """Aggregate timings for one disk-serve run.
+
+    Built only when NVME_SERVE_PROFILE is on; the normal path never touches it.
+    """
+
+    def __init__(self, clock=time.perf_counter):
+        self._clock = clock
+        self._start = clock()
+        self.bytes = 0
+        self.writes = 0
+        self.bursts = 0
+        self.reads = 0
+        self.blocks = 0
+        self.sizes = collections.Counter()
+        self.data_blocks = 0
+        self.meta_blocks = 0
+        self.zero_blocks = 0
+        self.preads = 0
+        self.pread_bytes = 0
+        self.pread_s = 0.0
+        self.pack_s = 0.0
+        self.write_s = 0.0
+        self.wait_s = 0.0
+        self.turnaround_n = 0
+        self.turnaround_s = 0.0
+        self.turnaround_max_s = 0.0
+
+    def note_pack(self, seconds):
+        self.pack_s += seconds
+
+    def note_reads(self, reads):
+        for _lba, count in reads:
+            self.reads += 1
+            self.blocks += count
+            self.sizes[count] += 1
+
+    def note_pread(self, seconds, nbytes):
+        self.preads += 1
+        self.pread_bytes += nbytes
+        self.pread_s += seconds
+        self.data_blocks += 1
+
+    def note_meta_block(self):
+        self.meta_blocks += 1
+
+    def note_zero_block(self):
+        self.zero_blocks += 1
+
+    def note_wait(self, seconds):
+        self.wait_s += seconds
+
+    def note_write(self, seconds, nbytes, bursts):
+        self.writes += 1
+        self.write_s += seconds
+        self.bytes += nbytes
+        self.bursts += bursts
+
+    def note_turnaround(self, seconds):
+        self.turnaround_n += 1
+        self.turnaround_s += seconds
+        if seconds > self.turnaround_max_s:
+            self.turnaround_max_s = seconds
+
+    def report(self):
+        duration = max(self._clock() - self._start, 1e-9)
+        rate = self.bytes / duration / 1e6
+        avg_ms = (self.turnaround_s * 1000 / self.turnaround_n
+                  if self.turnaround_n else 0.0)
+        sizes = ",".join(f"{count}:{self.sizes[count]}"
+                         for count in sorted(self.sizes))
+        return (
+            f"serve profile: duration={duration:.3f}s MB/s={rate:.2f} "
+            f"bytes={self.bytes} writes={self.writes} bursts={self.bursts} "
+            f"reads={self.reads} blocks={self.blocks} sizes={sizes} "
+            f"data_blocks={self.data_blocks} meta_blocks={self.meta_blocks} "
+            f"zero_blocks={self.zero_blocks} preads={self.preads} "
+            f"pread_bytes={self.pread_bytes} "
+            f"pack={self.pack_s * 1000:.3f}ms "
+            f"pread={self.pread_s * 1000:.3f}ms "
+            f"write={self.write_s * 1000:.3f}ms "
+            f"wait={self.wait_s * 1000:.3f}ms "
+            f"turnaround_avg={avg_ms:.1f}ms "
+            f"turnaround_max={self.turnaround_max_s * 1000:.1f}ms")
+
 
 def _on_wire(blob):
     """Byte-swap every word.
@@ -2707,7 +2802,29 @@ def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
     `reload` is a threading.Event: when set, the loop sends one OP_RELOAD
     frame and clears it. No REPLY is ever read for it: the IPROG reset
     surfaces as Ft601Lost on the next USB op.
+
+    With NVME_SERVE_PROFILE=1, one timing summary is printed when serving
+    ends; when the variable is off nothing here constructs a profiler.
     """
+    if not serve_profile_enabled():
+        return _serve(dev, image, tunnel=tunnel, stop=stop, ready=ready,
+                      reload=reload)
+    profile = ServeProfile()
+    setter = getattr(image, "set_profiler", None)
+    if setter is not None:
+        setter(profile)
+    try:
+        return _serve(dev, image, tunnel=tunnel, stop=stop, ready=ready,
+                      reload=reload, profile=profile)
+    finally:
+        if setter is not None:
+            setter(None)
+        print(profile.report(), flush=True)
+
+
+def _serve(dev, image, tunnel=None, stop=None, ready=None, reload=None,
+           profile=None):
+    """Run the disk serve loop; `profile` is only set by opt-in profiling."""
     nblocks = len(image) // BLOCK
     hello = swap_words(pack_hello(nblocks))
     while not _offer_hello(dev, hello, "startup", stop=stop):
@@ -2736,6 +2853,7 @@ def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
     recent = collections.deque(maxlen=RECENT_WRITES)
     odd = []
     asked = [False]
+    profile_turn_start = None
     # signal() is only legal on the main thread. A DiskServer thread skips it.
     if (threading.current_thread() is threading.main_thread()
             and hasattr(signal, "SIGUSR1")):
@@ -2810,7 +2928,12 @@ def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
                     tunnel.complete(*got)
             if reads is None:
                 break
+            if profile is not None:
+                tp0 = time.perf_counter()
             n = pack_replies(out, n, image, reads)
+            if profile is not None:
+                profile.note_pack(time.perf_counter() - tp0)
+                profile.note_reads(reads)
             answered.append(reads)
         k = len(answered)
         if odd:
@@ -2858,12 +2981,18 @@ def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
                 dev.end_read()
             # Short enough that stop() is not stuck behind an idle read
             # while a disk reply is what actually blocks the thread.
+            if profile is not None:
+                tw0 = time.perf_counter()
             new = dev.read_words(min(dev.TIMEOUT_MS, 200))
+            if profile is not None:
+                profile.note_wait(time.perf_counter() - tw0)
             now = time.monotonic()
             if asked[0]:
                 asked[0] = False
                 dump_recent(recent, words, time.perf_counter())
             if new:
+                if profile is not None and profile_turn_start is None:
+                    profile_turn_start = time.perf_counter()
                 words.extend(new)
                 last_data = now
                 continue
@@ -2895,6 +3024,11 @@ def serve(dev, image, tunnel=None, stop=None, ready=None, reload=None):
             continue
         t1 = time.perf_counter()
         recent.append((t0, t1 - t0, n, answered))
+        if profile is not None:
+            profile.note_write(t1 - t0, n, k)
+            if profile_turn_start is not None:
+                profile.note_turnaround(t1 - profile_turn_start)
+                profile_turn_start = None
         if last_write is not None:
             gap_s += t0 - last_write
         last_write = t1
