@@ -36,6 +36,16 @@ class TestNvmeCapGuard(unittest.TestCase):
         cc = loop.index("NVME_REG(REG_CC)")
         self.assertLess(call, cc)
 
+
+    def test_guard_probes_second_read_and_readback(self):
+        body = self._function("restore_nvme_id_regs")
+        self.assertIn("cap_bad_lo |= 0x80000000u", body)
+        self.assertIn("cap_bad_lo |= 0x40000000u", body)
+        # Second read happens before any repair write; readback after writes.
+        first_write = body.index("NVME_REG(REG_CAP_LO) = NVME_ID_CAP_LO;")
+        self.assertLess(body.index("0x80000000u"), first_write)
+        self.assertLess(first_write, body.index("0x40000000u"))
+
     def test_debug_registers_expose_repair_count_and_bad_cap(self):
         body = self._function("reg_get")
         self.assertIn("if (word == 29)", body)

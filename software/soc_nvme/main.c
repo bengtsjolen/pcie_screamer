@@ -553,10 +553,18 @@ static void restore_nvme_id_regs(void)
 	if (cap_lo == NVME_ID_CAP_LO && cap_hi == NVME_ID_CAP_HI && vs == NVME_ID_VS)
 		return;
 	cap_bad_lo = cap_lo;
+	/* Diagnostic flags in the top bits of the last bad value:
+	 * bit31: a second read before repairing was already correct (transient
+	 *        read / read path rather than stored data);
+	 * bit30: CAP_LO readback after the repair did not match. */
+	if (NVME_REG(REG_CAP_LO) == NVME_ID_CAP_LO)
+		cap_bad_lo |= 0x80000000u;
 	cap_repair_count++;
 	NVME_REG(REG_CAP_LO) = NVME_ID_CAP_LO;
 	NVME_REG(REG_CAP_HI) = NVME_ID_CAP_HI;
 	NVME_REG(REG_VS)     = NVME_ID_VS;
+	if (NVME_REG(REG_CAP_LO) != NVME_ID_CAP_LO)
+		cap_bad_lo |= 0x40000000u;
 }
 
 /* The next word, if one is waiting. */

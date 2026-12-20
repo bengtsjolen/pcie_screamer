@@ -43,6 +43,7 @@ from gateware.ft601 import FT601Sync
 from gateware.ft601_link import FT601CpuLink
 from gateware.disk_read_dma import DiskReadDMA
 from gateware.nvme_irq import NVMeIRQ
+from gateware.wb_readonly import WishboneWriteBlock
 
 from platforms.pcie_squirrel import Platform
 
@@ -216,7 +217,13 @@ class SoCNVMeSquirrel(SoCCore):
                      mode="rw")
         self.submodules.pcie_bridge = pcie_bridge = ResetInserter()(LitePCIeWishboneBridge(
             endpoint, base_address=NVME_REGS_BASE))
-        self.bus.add_master(name="pcie_mmio", master=pcie_bridge.wishbone)
+        # CAP/CAP_HI/VS are read-only register words.  A host BAR write to them
+        # is turned into a read at the bridge output, so it cannot overwrite
+        # the identity registers (while still getting a normal bus ack).
+        self.submodules.pcie_mmio_guard = pcie_mmio_guard = WishboneWriteBlock(
+            tuple((NVME_REGS_BASE >> 2) + i for i in (0, 1, 2)))
+        self.comb += pcie_bridge.wishbone.connect(pcie_mmio_guard.sink)
+        self.bus.add_master(name="pcie_mmio", master=pcie_mmio_guard.source)
 
         # Link-down reset (sys domain): `_link_status.fields.status` is the hard IP's
         # `user_lnk_up` resynchronized into `sys` (see S7PCIEPHY.add_resync).  Hold the
