@@ -73,6 +73,19 @@
 #define CSTS_RDY    (1u << 0)
 #define CSTS_SHST_COMPLETE (2u << 2)
 
+/* Read-only controller identity registers. Keep these in sync with
+ * _nvme_regs_init() in soc_nvme_squirrel.py. Firmware re-asserts them so a
+ * spurious write or lost BRAM init cannot turn CAP.MQES into zero (which
+ * makes Linux compute q_depth=1 and queue_depth=0, failing tagset setup
+ * with -EINVAL). */
+#ifdef DISK_BACKEND_FT601
+#define NVME_ID_CAP_LO 0x0101003fu
+#else
+#define NVME_ID_CAP_LO 0x2001003fu
+#endif
+#define NVME_ID_CAP_HI 0x00000020u
+#define NVME_ID_VS      0x00010400u
+
 #define PAGE_SIZE   4096u
 #define BLOCK_SIZE  512u
 
@@ -523,6 +536,28 @@ static uint32_t disable_count;    /* controller_disable() calls          */
 static uint32_t cqe_write_fail_count;   /* CQE host_write failures       */
 static uint32_t cqe_visible_fail_count; /* CQE readback never matched    */
 static uint32_t msi_send_count;         /* MSI asserted (admin path)     */
+static uint32_t cap_repair_count;       /* CAP/VS unexpectedly changed   */
+static uint32_t cap_bad_lo;             /* last unexpected CAP_LO value  */
+
+/* CAP/VS are read-only to the NVMe host, but they live in the same BAR0 SRAM
+ * as CC/CSTS/AQA/doorbells. If a stray write or partial BRAM init clears them,
+ * Linux reads MQES=0 and fails with "IO queues tagset allocation failed -22"
+ * even though the controller still services admin commands. Put the expected
+ * identity back on every main-loop pass (normally just three reads). */
+static void restore_nvme_id_regs(void)
+{
+	uint32_t cap_lo = NVME_REG(REG_CAP_LO);
+	uint32_t cap_hi = NVME_REG(REG_CAP_HI);
+	uint32_t vs     = NVME_REG(REG_VS);
+
+	if (cap_lo == NVME_ID_CAP_LO && cap_hi == NVME_ID_CAP_HI && vs == NVME_ID_VS)
+		return;
+	cap_bad_lo = cap_lo;
+	cap_repair_count++;
+	NVME_REG(REG_CAP_LO) = NVME_ID_CAP_LO;
+	NVME_REG(REG_CAP_HI) = NVME_ID_CAP_HI;
+	NVME_REG(REG_VS)     = NVME_ID_VS;
+}
 
 /* The next word, if one is waiting. */
 static int ft_take_word(uint32_t *word)
@@ -639,7 +674,8 @@ static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 	 *   20 SQ0TDBL (admin SQ doorbell), 21 CQ0HDBL (admin CQ doorbell)
 	 *   22 admin commands processed, 23 admin completions posted+visible
 	 *   24 controller enable count, 25 controller disable count
-	 *   26 CQE write failures, 27 CQE readback failures, 28 MSI sends */
+	 *   26 CQE write failures, 27 CQE readback failures, 28 MSI sends
+	 *   29 CAP/VS repair count, 30/31 last bad CAP_LO low/high16 */
 	if (word == 0) return 0xab89;
 	if (word == 1) return nvme_dbg_flags();
 	if (word == 2) return (uint16_t)(NVME_REG(REG_CC) & 0xffffu);
@@ -669,6 +705,9 @@ static uint16_t reg_get(uint32_t hi, int cfg, uint16_t req)
 	if (word == 26) return (uint16_t)(cqe_write_fail_count & 0xffffu);
 	if (word == 27) return (uint16_t)(cqe_visible_fail_count & 0xffffu);
 	if (word == 28) return (uint16_t)(msi_send_count & 0xffffu);
+	if (word == 29) return (uint16_t)(cap_repair_count & 0xffffu);
+	if (word == 30) return (uint16_t)(cap_bad_lo & 0xffffu);
+	if (word == 31) return (uint16_t)(cap_bad_lo >> 16);
 	return 0;
 }
 
@@ -1948,6 +1987,7 @@ int main(void)
 #endif
 
 	for (;;) {
+		restore_nvme_id_regs();
 		uint32_t cc  = NVME_REG(REG_CC);
 		uint32_t en  = cc & CC_EN;
 		uint32_t shn = cc & CC_SHN_MASK;
