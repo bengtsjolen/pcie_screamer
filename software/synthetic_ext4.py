@@ -1036,6 +1036,118 @@ class SyntheticExt4:
         if n < take:
             out[out_pos + n:out_pos + take] = bytes(take - n)
 
+    def pack_replies(self, out, n, reads, wire_header, header_size,
+                     sector_size, magic, op_data, op_error, max_blocks):
+        """Write wire-order DATA/ERROR replies directly into ``out``."""
+        size = len(self)
+        meta = self._meta
+        runs = self._runs
+        sources = self._sources
+        profile = self._profile
+        zero = _ZERO_BLOCK
+        run_hint = self._run_hint
+        blk = BLOCK_SIZE
+        mask = blk - 1
+        for lba, count in reads:
+            start = lba * sector_size
+            nbytes = count * sector_size
+            if count < 1 or count > max_blocks or start + nbytes > size:
+                print(f"read rejected lba={lba} n={count}", flush=True)
+                wire_header.pack_into(out, n, magic, op_error, lba, 1)
+                n += header_size
+                continue
+            wire_header.pack_into(out, n, magic, op_data, lba, count)
+            n += header_size
+            pos = start
+            end = start + nbytes
+            out_pos = n
+            while pos < end:
+                block = pos // blk
+                block_off = pos & mask
+                take = blk - block_off
+                remain = end - pos
+                if take > remain:
+                    take = remain
+                data = meta.get(block)
+                if data is not None:
+                    if profile is not None:
+                        profile.note_meta_block()
+                    out[out_pos:out_pos + take] = data[block_off:block_off + take]
+                    pos += take
+                    out_pos += take
+                    continue
+                if block_off == 0 and take == blk:
+                    run = None
+                    if run_hint < len(runs):
+                        r = runs[run_hint]
+                        if r[0] <= block < r[1]:
+                            run = r
+                    if run is None:
+                        run = self._lookup_run(block)
+                        run_hint = self._run_hint
+                    if run is None:
+                        if profile is not None:
+                            profile.note_zero_block()
+                        out[out_pos:out_pos + blk] = zero
+                        pos += blk
+                        out_pos += blk
+                        continue
+                    first, _end_block, src_index, src_block_off = run
+                    source = sources[src_index]
+                    byte_off = (src_block_off + (block - first)) * blk
+                    remaining = source.size - byte_off
+                    if remaining <= 0:
+                        if profile is not None:
+                            profile.note_zero_block()
+                        out[out_pos:out_pos + blk] = zero
+                        pos += blk
+                        out_pos += blk
+                        continue
+                    data_take = blk if remaining >= blk else remaining
+                    mm = source.mm
+                    if mm is None:
+                        mm = self._source_mmap(source)
+                    if mm is not None:
+                        if byte_off >= source.mm_len:
+                            data_take = 0
+                        elif byte_off + data_take > source.mm_len:
+                            data_take = source.mm_len - byte_off
+                        if profile is not None:
+                            t0 = time.perf_counter()
+                            if data_take > 0:
+                                out[out_pos:out_pos + data_take] = \
+                                    mm[byte_off:byte_off + data_take]
+                            profile.note_pread(time.perf_counter() - t0, data_take)
+                        elif data_take > 0:
+                            out[out_pos:out_pos + data_take] = \
+                                mm[byte_off:byte_off + data_take]
+                        if data_take < blk:
+                            out[out_pos + data_take:out_pos + blk] = \
+                                bytes(blk - data_take)
+                    else:
+                        if profile is not None:
+                            t0 = time.perf_counter()
+                            data = os.pread(source.fd, data_take, byte_off)
+                            profile.note_pread(time.perf_counter() - t0, len(data))
+                        else:
+                            data = os.pread(source.fd, data_take, byte_off)
+                        if len(data) < blk:
+                            data = data + bytes(blk - len(data))
+                        out[out_pos:out_pos + blk] = data
+                    pos += blk
+                    out_pos += blk
+                    continue
+                if profile is not None:
+                    self._copy_data_slice_profiled(
+                        out, out_pos, block, block_off, take, profile)
+                else:
+                    self._copy_data_slice(out, out_pos, block, block_off, take)
+                pos += take
+                out_pos += take
+            n += nbytes
+        self._run_hint = run_hint
+        return n
+
     def _data_block_profiled(self, block, profile):
         out = bytearray(BLOCK_SIZE)
         self._copy_data_block_profiled(out, 0, block, profile)

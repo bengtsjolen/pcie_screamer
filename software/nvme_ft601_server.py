@@ -1252,6 +1252,10 @@ def pack_replies(out, n, image, reads):
     DATA reply is a byte-swapped header plus the sectors copied unchanged.
     Returns the new offset.
     """
+    if isinstance(image, SyntheticExt4):
+        return image.pack_replies(
+            out, n, reads, WIRE_HEADER, HEADER.size, BLOCK,
+            MAGIC, OP_DATA, OP_ERROR, MAX_BLOCKS)
     size = len(image)
     read_into = None if isinstance(image, DiskImage) else getattr(image, "read_into", None)
     for lba, count in reads:
