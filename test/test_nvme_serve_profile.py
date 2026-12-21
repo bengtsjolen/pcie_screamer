@@ -54,7 +54,8 @@ class ServeProfileTests(unittest.TestCase):
         p.note_meta_block()
         p.note_zero_block()
         p.note_wait(0.020)
-        p.note_write(0.005, 4608, 1)
+        p.note_activity_start(10.0)
+        p.note_write(0.005, 4608, 1, when=10.035)
         p.note_turnaround(0.035)
         text = p.report()
         self.assertIn("serve profile:", text)
@@ -76,6 +77,9 @@ class ServeProfileTests(unittest.TestCase):
         self.assertIn("write=", text)
         self.assertIn("wait=", text)
         self.assertIn("turnaround_avg=35.0ms", text)
+        self.assertIn("active: window=0.035s MB/s=0.13", text)
+        self.assertIn("host_busy: total=15.000ms MB/s=0.31", text)
+        self.assertGreaterEqual(text.count("\n"), 3)
 
     def test_disabled_synthetic_read_does_not_call_timer(self):
         with tempfile.TemporaryDirectory() as d:

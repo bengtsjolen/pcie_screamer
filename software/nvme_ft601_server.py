@@ -209,6 +209,12 @@ class ServeProfile:
         self.turnaround_n = 0
         self.turnaround_s = 0.0
         self.turnaround_max_s = 0.0
+        self._activity_start = None
+        self._activity_last = None
+
+    def note_activity_start(self, when=None):
+        if self._activity_start is None:
+            self._activity_start = self._clock() if when is None else when
 
     def note_pack(self, seconds):
         self.pack_s += seconds
@@ -234,11 +240,12 @@ class ServeProfile:
     def note_wait(self, seconds):
         self.wait_s += seconds
 
-    def note_write(self, seconds, nbytes, bursts):
+    def note_write(self, seconds, nbytes, bursts, when=None):
         self.writes += 1
         self.write_s += seconds
         self.bytes += nbytes
         self.bursts += bursts
+        self._activity_last = self._clock() if when is None else when
 
     def note_turnaround(self, seconds):
         self.turnaround_n += 1
@@ -249,21 +256,32 @@ class ServeProfile:
     def report(self):
         duration = max(self._clock() - self._start, 1e-9)
         rate = self.bytes / duration / 1e6
+        if self._activity_start is None or self._activity_last is None:
+            active_window = 0.0
+        else:
+            active_window = max(self._activity_last - self._activity_start, 0.0)
+        active_rate = (self.bytes / active_window / 1e6
+                       if active_window > 0 else 0.0)
+        busy = self.pack_s + self.write_s
+        busy_rate = self.bytes / busy / 1e6 if busy > 0 else 0.0
         avg_ms = (self.turnaround_s * 1000 / self.turnaround_n
                   if self.turnaround_n else 0.0)
         sizes = ",".join(f"{count}:{self.sizes[count]}"
                          for count in sorted(self.sizes))
         return (
-            f"serve profile: duration={duration:.3f}s MB/s={rate:.2f} "
-            f"bytes={self.bytes} writes={self.writes} bursts={self.bursts} "
-            f"reads={self.reads} blocks={self.blocks} sizes={sizes} "
-            f"data_blocks={self.data_blocks} meta_blocks={self.meta_blocks} "
-            f"zero_blocks={self.zero_blocks} preads={self.preads} "
-            f"pread_bytes={self.pread_bytes} "
+            "serve profile:\n"
+            f"  bytes={self.bytes} writes={self.writes} bursts={self.bursts} "
+            f"reads={self.reads} blocks={self.blocks} sizes={sizes}\n"
+            f"  blocks: data_blocks={self.data_blocks} "
+            f"meta_blocks={self.meta_blocks} zero_blocks={self.zero_blocks} "
+            f"preads={self.preads} pread_bytes={self.pread_bytes}\n"
+            f"  wall: duration={duration:.3f}s MB/s={rate:.2f}\n"
+            f"  active: window={active_window:.3f}s MB/s={active_rate:.2f}\n"
+            f"  host_busy: total={busy * 1000:.3f}ms MB/s={busy_rate:.2f} "
             f"pack={self.pack_s * 1000:.3f}ms "
             f"pread={self.pread_s * 1000:.3f}ms "
-            f"write={self.write_s * 1000:.3f}ms "
-            f"wait={self.wait_s * 1000:.3f}ms "
+            f"write={self.write_s * 1000:.3f}ms\n"
+            f"  wait={self.wait_s * 1000:.3f}ms "
             f"turnaround_avg={avg_ms:.1f}ms "
             f"turnaround_max={self.turnaround_max_s * 1000:.1f}ms")
 
@@ -3009,6 +3027,7 @@ def _serve(dev, image, tunnel=None, stop=None, ready=None, reload=None,
             if new:
                 if profile is not None and profile_turn_start is None:
                     profile_turn_start = time.perf_counter()
+                    profile.note_activity_start(profile_turn_start)
                 words.extend(new)
                 last_data = now
                 continue
@@ -3041,7 +3060,7 @@ def _serve(dev, image, tunnel=None, stop=None, ready=None, reload=None,
         t1 = time.perf_counter()
         recent.append((t0, t1 - t0, n, answered))
         if profile is not None:
-            profile.note_write(t1 - t0, n, k)
+            profile.note_write(t1 - t0, n, k, when=t1)
             if profile_turn_start is not None:
                 profile.note_turnaround(t1 - profile_turn_start)
                 profile_turn_start = None
