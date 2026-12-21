@@ -140,5 +140,25 @@ class ServeProfileTests(unittest.TestCase):
             self.assertIsNone(img._profile)
 
 
+class TestServeProfileCommit(unittest.TestCase):
+    def test_report_includes_server_commit(self):
+        text = server.ServeProfile(commit="abc1234").report()
+        self.assertIn("  commit=abc1234\n", text)
+
+    def test_server_commit_env_override_and_fallback(self):
+        self.assertEqual(
+            server.server_commit({"NVME_SERVER_COMMIT": "deadbee"}),
+            "deadbee",
+        )
+        self.assertEqual(
+            server.server_commit({"ENIGMA_COMMIT": "cafebabe"}),
+            "cafebabe",
+        )
+        self.assertEqual(
+            server.server_commit({}, path="/no/such/dir/nvme_ft601_server.py"),
+            "unknown",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

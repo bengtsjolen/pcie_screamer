@@ -121,6 +121,7 @@ import select
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -182,15 +183,40 @@ def serve_profile_enabled(env=None):
     return str(env.get(SERVE_PROFILE_ENV, "")).strip().lower() in _TRUE_FLAGS
 
 
+def server_commit(env=None, path=None):
+    """Short git hash of the checkout running this server, or "unknown"."""
+    env = os.environ if env is None else env
+    for key in ("NVME_SERVER_COMMIT", "ENIGMA_COMMIT"):
+        value = str(env.get(key, "")).strip()
+        if value:
+            return value
+    directory = os.path.dirname(os.path.abspath(path or __file__))
+    while True:
+        if os.path.isdir(os.path.join(directory, ".git")):
+            try:
+                output = subprocess.check_output(
+                    ["git", "-C", directory, "rev-parse", "--short=7", "HEAD"],
+                    stderr=subprocess.DEVNULL, text=True, timeout=1.0,
+                ).strip()
+            except Exception:
+                return "unknown"
+            return output or "unknown"
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return "unknown"
+        directory = parent
+
+
 class ServeProfile:
     """Aggregate timings for one disk-serve run.
 
     Built only when NVME_SERVE_PROFILE is on; the normal path never touches it.
     """
 
-    def __init__(self, clock=time.perf_counter):
+    def __init__(self, clock=time.perf_counter, commit=None):
         self._clock = clock
         self._start = clock()
+        self.commit = server_commit() if commit is None else commit
         self.bytes = 0
         self.writes = 0
         self.bursts = 0
@@ -270,6 +296,7 @@ class ServeProfile:
                          for count in sorted(self.sizes))
         return (
             "serve profile:\n"
+            f"  commit={self.commit}\n"
             f"  bytes={self.bytes} writes={self.writes} bursts={self.bursts} "
             f"reads={self.reads} blocks={self.blocks} sizes={sizes}\n"
             f"  blocks: data_blocks={self.data_blocks} "
