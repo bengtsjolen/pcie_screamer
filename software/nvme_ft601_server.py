@@ -125,6 +125,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import zlib
 from typing import NamedTuple, Optional
 
@@ -189,6 +190,9 @@ APP_INFO_RESOURCE = "app_info.json"
 def _app_info_candidates():
     here = os.path.dirname(os.path.abspath(__file__))
     yield os.path.join(here, "..", "resources", "base", APP_INFO_RESOURCE)
+    yield os.path.join(os.path.dirname(sys.executable), APP_INFO_RESOURCE)
+    yield os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                       APP_INFO_RESOURCE)
     yield os.path.join(os.path.dirname(sys.executable), "resources", "base",
                        APP_INFO_RESOURCE)
     yield os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
@@ -3686,10 +3690,12 @@ class DiskServer:
                     continue
                 except Exception as exc:
                     self.error = exc
+                    traceback.print_exc()
                     break
                 break
         except Exception as exc:
             self.error = exc
+            traceback.print_exc()
         finally:
             dev, self._dev = self._dev, None
             self._close_dev(dev)

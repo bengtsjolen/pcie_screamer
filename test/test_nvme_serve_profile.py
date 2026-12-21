@@ -146,6 +146,28 @@ class TestServeProfileCommit(unittest.TestCase):
         text = server.ServeProfile(commit="abc1234").report()
         self.assertIn("  commit=abc1234\n", text)
 
+    def test_server_commit_reads_frozen_app_dir_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "app_info.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"schema": 1, "version": "2.2.0",
+                           "commit": "frozen1"}, f)
+            exe = os.path.join(tmp, "CTX-U5-Enigma")
+            with mock.patch.object(server.sys, "executable", exe), \
+                    mock.patch.object(server.sys, "argv", [exe]), \
+                    mock.patch.object(
+                        server, "__file__",
+                        os.path.join(tmp, "src", "main", "python",
+                                     "nvme_ft601_server.py")), \
+                    mock.patch.object(server.os, "getcwd", return_value=tmp):
+                self.assertEqual(server.server_commit(), "frozen1")
+
+    def test_server_run_logs_exceptions(self):
+        with open(server.__file__, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("import traceback", text)
+        self.assertIn("traceback.print_exc()", text)
+
     def test_server_commit_reads_app_info_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "app_info.json")
