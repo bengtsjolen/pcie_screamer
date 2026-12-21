@@ -63,7 +63,8 @@ class DiskReadDMA(Module, AutoCSR):
       * ``words``                  : USB words taken so far. Wraps.
     """
 
-    def __init__(self, endpoint, timeout_cycles=10_000_000):
+    def __init__(self, endpoint, timeout_cycles=100_000_000):
+        self.timeout_cycles = timeout_cycles
         self.port = port = endpoint.crossbar.get_master_port(write_only=True)
         adr_width = len(port.source.adr)
 

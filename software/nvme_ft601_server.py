@@ -1253,6 +1253,7 @@ def pack_replies(out, n, image, reads):
     Returns the new offset.
     """
     size = len(image)
+    read_into = None if isinstance(image, DiskImage) else getattr(image, "read_into", None)
     for lba, count in reads:
         start = lba * BLOCK
         nbytes = count * BLOCK
@@ -1263,7 +1264,10 @@ def pack_replies(out, n, image, reads):
             continue
         WIRE_HEADER.pack_into(out, n, MAGIC, OP_DATA, lba, count)
         n += HEADER.size
-        _put_payload(out, n, image, start, nbytes)
+        if read_into is not None:
+            read_into(out, n, start, nbytes)
+        else:
+            _put_payload(out, n, image, start, nbytes)
         n += nbytes
     return n
 

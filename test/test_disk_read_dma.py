@@ -721,5 +721,10 @@ class TestDiskReadDMA(unittest.TestCase):
         self.assertEqual(got, payload)
 
 
+    def test_default_timeout_covers_slow_host_stall(self):
+        dut = DiskReadDMA(_MockEndpoint())
+        self.assertGreaterEqual(dut.timeout_cycles, 100_000_000)
+
+
 if __name__ == "__main__":
     unittest.main()

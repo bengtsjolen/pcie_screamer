@@ -13,6 +13,7 @@ builds of the same unchanged list are byte-identical.
 """
 
 import hashlib
+import mmap
 import os
 import re
 import stat
@@ -23,6 +24,9 @@ from bisect import bisect_right
 BLOCK_SIZE = 4096
 BLOCKS_PER_GROUP = 32768
 FREE_SLACK = 1 << 20
+# Small files stay on pread so a source truncated after construction still
+# reads as zeros; large source files are mapped lazily and read with a copy.
+MMAP_MIN_SIZE = 1 << 20
 
 # A group 0 inode table holds inodes 1..ipg; inodes 1..10 are reserved and the
 # root directory is inode 2, so group 0 contributes ipg - 10 usable inodes and
@@ -170,7 +174,7 @@ def _estimate_blocks(data_blocks, file_sizes):
 class _Source:
     """One collected source file: its path, name, and stat metadata."""
 
-    __slots__ = ("path", "name", "size", "mode", "mtime", "fd")
+    __slots__ = ("path", "name", "size", "mode", "mtime", "fd", "mm", "mm_len")
 
     def __init__(self, path, name, size, mode, mtime, fd):
         self.path = path
@@ -179,6 +183,8 @@ class _Source:
         self.mode = mode
         self.mtime = mtime
         self.fd = fd
+        self.mm = None
+        self.mm_len = 0
 
 
 def _validate_name(name):
@@ -204,6 +210,13 @@ def _validate_label(label):
 
 def _close_all(sources):
     for source in sources:
+        if source.mm is not None:
+            try:
+                source.mm.close()
+            except (OSError, ValueError):
+                pass
+            source.mm = None
+            source.mm_len = 0
         if source.fd is not None:
             try:
                 os.close(source.fd)
@@ -331,6 +344,7 @@ class SyntheticExt4:
         self._meta = {}
         self._runs = []
         self._run_starts = ()
+        self._run_hint = 0
         self._profile = None
 
         _validate_label(label)
@@ -773,6 +787,42 @@ class SyntheticExt4:
         """Attach an opt-in read profiler, or None to disable it."""
         self._profile = profiler
 
+    def _lookup_run(self, block):
+        runs = self._runs
+        if not runs:
+            return None
+        hint = self._run_hint
+        if 0 <= hint < len(runs):
+            run = runs[hint]
+            if run[0] <= block < run[1]:
+                return run
+        i = bisect_right(self._run_starts, block) - 1
+        if i < 0:
+            return None
+        run = runs[i]
+        if block >= run[1]:
+            return None
+        self._run_hint = i
+        return run
+
+    def _source_mmap(self, source):
+        if source.mm is not None:
+            return source.mm
+        if source.size < MMAP_MIN_SIZE:
+            return None
+        try:
+            st = os.fstat(source.fd)
+            length = min(source.size, st.st_size)
+            if length <= 0:
+                source.mm_len = 0
+                return None
+            mm = mmap.mmap(source.fd, length, access=mmap.ACCESS_READ)
+        except (OSError, ValueError):
+            return None
+        source.mm = mm
+        source.mm_len = length
+        return mm
+
     def read_into(self, out, n, start, nbytes):
         """Copy ``[start, start + nbytes)`` of the volume into ``out[n:n + nbytes]``.
 
@@ -785,23 +835,41 @@ class SyntheticExt4:
         if n < 0 or n + nbytes > len(out):
             raise ValueError("output buffer too short")
         profile = self._profile
-        if profile is not None:
-            self._read_into_profiled(out, n, start, nbytes, profile)
+        if profile is None:
+            if nbytes == BLOCK_SIZE and (start & (BLOCK_SIZE - 1)) == 0:
+                block = start >> 12
+                data = self._meta.get(block)
+                if data is not None:
+                    out[n:n + BLOCK_SIZE] = data
+                else:
+                    self._copy_data_block(out, n, block)
+                return
+            pos = start
+            end = start + nbytes
+            out_pos = n
+            meta = self._meta
+            while pos < end:
+                block = pos // BLOCK_SIZE
+                block_off = pos % BLOCK_SIZE
+                take = min(BLOCK_SIZE - block_off, end - pos)
+                data = meta.get(block)
+                if data is not None:
+                    out[out_pos:out_pos + take] = data[block_off:block_off + take]
+                else:
+                    self._copy_data_slice(out, out_pos, block, block_off, take)
+                pos += take
+                out_pos += take
             return
-        pos = start
-        end = start + nbytes
-        out_pos = n
-        meta = self._meta
-        while pos < end:
-            block = pos // BLOCK_SIZE
-            block_off = pos % BLOCK_SIZE
-            data = meta.get(block)
-            if data is None:
-                data = self._data_block(block)
-            take = min(BLOCK_SIZE - block_off, end - pos)
-            out[out_pos:out_pos + take] = data[block_off:block_off + take]
-            pos += take
-            out_pos += take
+        if nbytes == BLOCK_SIZE and (start & (BLOCK_SIZE - 1)) == 0:
+            block = start >> 12
+            data = self._meta.get(block)
+            if data is not None:
+                profile.note_meta_block()
+                out[n:n + BLOCK_SIZE] = data
+            else:
+                self._copy_data_block_profiled(out, n, block, profile)
+            return
+        self._read_into_profiled(out, n, start, nbytes, profile)
 
     def _read_into_profiled(self, out, n, start, nbytes, profile):
         pos = start
@@ -811,64 +879,173 @@ class SyntheticExt4:
         while pos < end:
             block = pos // BLOCK_SIZE
             block_off = pos % BLOCK_SIZE
-            data = meta.get(block)
-            if data is None:
-                data = self._data_block_profiled(block, profile)
-            else:
-                profile.note_meta_block()
             take = min(BLOCK_SIZE - block_off, end - pos)
-            out[out_pos:out_pos + take] = data[block_off:block_off + take]
+            data = meta.get(block)
+            if data is not None:
+                profile.note_meta_block()
+                out[out_pos:out_pos + take] = data[block_off:block_off + take]
+            else:
+                self._copy_data_slice_profiled(
+                    out, out_pos, block, block_off, take, profile)
             pos += take
             out_pos += take
 
-    def _data_block_profiled(self, block, profile):
+    def _copy_data_block(self, out, out_pos, block):
         runs = self._runs
-        starts = self._run_starts
-        if not runs:
-            profile.note_zero_block()
-            return _ZERO_BLOCK
-        i = bisect_right(starts, block) - 1
-        if i < 0:
-            profile.note_zero_block()
-            return _ZERO_BLOCK
-        first, end_block, src_index, src_block_off = runs[i]
-        if block >= end_block:
-            profile.note_zero_block()
-            return _ZERO_BLOCK
+        run = None
+        hint = self._run_hint
+        if hint < len(runs):
+            r = runs[hint]
+            if r[0] <= block < r[1]:
+                run = r
+        if run is None:
+            run = self._lookup_run(block)
+            if run is None:
+                out[out_pos:out_pos + BLOCK_SIZE] = _ZERO_BLOCK
+                return
+        first, _end, src_index, src_block_off = run
+        source = self._sources[src_index]
+        byte_off = (src_block_off + (block - first)) * BLOCK_SIZE
+        remaining = source.size - byte_off
+        if remaining <= 0:
+            out[out_pos:out_pos + BLOCK_SIZE] = _ZERO_BLOCK
+            return
+        take = BLOCK_SIZE if remaining >= BLOCK_SIZE else remaining
+        mm = source.mm
+        if mm is None:
+            mm = self._source_mmap(source)
+        if mm is not None:
+            if byte_off >= source.mm_len:
+                take = 0
+            elif byte_off + take > source.mm_len:
+                take = source.mm_len - byte_off
+            if take > 0:
+                out[out_pos:out_pos + take] = mm[byte_off:byte_off + take]
+            if take < BLOCK_SIZE:
+                out[out_pos + take:out_pos + BLOCK_SIZE] = bytes(BLOCK_SIZE - take)
+            return
+        data = os.pread(source.fd, take, byte_off)
+        if len(data) < BLOCK_SIZE:
+            data = data + bytes(BLOCK_SIZE - len(data))
+        out[out_pos:out_pos + BLOCK_SIZE] = data
+
+    def _copy_data_block_profiled(self, out, out_pos, block, profile):
+        runs = self._runs
+        run = None
+        hint = self._run_hint
+        if hint < len(runs):
+            r = runs[hint]
+            if r[0] <= block < r[1]:
+                run = r
+        if run is None:
+            run = self._lookup_run(block)
+            if run is None:
+                profile.note_zero_block()
+                out[out_pos:out_pos + BLOCK_SIZE] = _ZERO_BLOCK
+                return
+        first, _end, src_index, src_block_off = run
         source = self._sources[src_index]
         byte_off = (src_block_off + (block - first)) * BLOCK_SIZE
         remaining = source.size - byte_off
         if remaining <= 0:
             profile.note_zero_block()
-            return _ZERO_BLOCK
+            out[out_pos:out_pos + BLOCK_SIZE] = _ZERO_BLOCK
+            return
+        take = BLOCK_SIZE if remaining >= BLOCK_SIZE else remaining
+        mm = source.mm
+        if mm is None:
+            mm = self._source_mmap(source)
+        if mm is not None:
+            avail = max(0, min(take, source.mm_len - byte_off))
+            t0 = time.perf_counter()
+            if avail > 0:
+                out[out_pos:out_pos + avail] = mm[byte_off:byte_off + avail]
+            profile.note_pread(time.perf_counter() - t0, avail)
+            if avail < BLOCK_SIZE:
+                out[out_pos + avail:out_pos + BLOCK_SIZE] = bytes(BLOCK_SIZE - avail)
+            return
         t0 = time.perf_counter()
-        data = os.pread(source.fd, min(BLOCK_SIZE, remaining), byte_off)
+        data = os.pread(source.fd, take, byte_off)
         profile.note_pread(time.perf_counter() - t0, len(data))
         if len(data) < BLOCK_SIZE:
             data = data + bytes(BLOCK_SIZE - len(data))
-        return data
+        out[out_pos:out_pos + BLOCK_SIZE] = data
+
+    def _copy_data_slice(self, out, out_pos, block, block_off, take):
+        run = self._lookup_run(block)
+        if run is None:
+            out[out_pos:out_pos + take] = bytes(take)
+            return
+        first, _end, src_index, src_block_off = run
+        source = self._sources[src_index]
+        byte_off = (src_block_off + (block - first)) * BLOCK_SIZE + block_off
+        remaining = source.size - byte_off
+        if remaining <= 0:
+            out[out_pos:out_pos + take] = bytes(take)
+            return
+        n = take if take <= remaining else remaining
+        mm = self._source_mmap(source)
+        if mm is not None:
+            if byte_off >= source.mm_len:
+                n = 0
+            elif byte_off + n > source.mm_len:
+                n = source.mm_len - byte_off
+            if n > 0:
+                out[out_pos:out_pos + n] = mm[byte_off:byte_off + n]
+            if n < take:
+                out[out_pos + n:out_pos + take] = bytes(take - n)
+            return
+        data = os.pread(source.fd, n, byte_off)
+        out[out_pos:out_pos + len(data)] = data
+        if len(data) < take:
+            out[out_pos + len(data):out_pos + take] = bytes(take - len(data))
+
+    def _copy_data_slice_profiled(self, out, out_pos, block, block_off, take, profile):
+        run = self._lookup_run(block)
+        if run is None:
+            profile.note_zero_block()
+            out[out_pos:out_pos + take] = bytes(take)
+            return
+        first, _end, src_index, src_block_off = run
+        source = self._sources[src_index]
+        block_byte_off = (src_block_off + (block - first)) * BLOCK_SIZE
+        remaining = source.size - block_byte_off
+        if remaining <= 0:
+            profile.note_zero_block()
+            out[out_pos:out_pos + take] = bytes(take)
+            return
+        block_len = BLOCK_SIZE if remaining >= BLOCK_SIZE else remaining
+        mm = self._source_mmap(source)
+        if mm is not None:
+            avail = max(0, min(block_len, source.mm_len - block_byte_off))
+            n = max(0, min(take, avail - block_off))
+            t0 = time.perf_counter()
+            if n > 0:
+                out[out_pos:out_pos + n] = \
+                    mm[block_byte_off + block_off:block_byte_off + block_off + n]
+            profile.note_pread(time.perf_counter() - t0, avail)
+            if n < take:
+                out[out_pos + n:out_pos + take] = bytes(take - n)
+            return
+        t0 = time.perf_counter()
+        data = os.pread(source.fd, block_len, block_byte_off)
+        profile.note_pread(time.perf_counter() - t0, len(data))
+        n = max(0, min(take, len(data) - block_off))
+        if n > 0:
+            out[out_pos:out_pos + n] = data[block_off:block_off + n]
+        if n < take:
+            out[out_pos + n:out_pos + take] = bytes(take - n)
+
+    def _data_block_profiled(self, block, profile):
+        out = bytearray(BLOCK_SIZE)
+        self._copy_data_block_profiled(out, 0, block, profile)
+        return bytes(out)
 
     def _data_block(self, block):
         """The 4096 bytes of a non-metadata block: from a data run, else zeros."""
-        runs = self._runs
-        starts = self._run_starts
-        if not runs:
-            return _ZERO_BLOCK
-        i = bisect_right(starts, block) - 1
-        if i < 0:
-            return _ZERO_BLOCK
-        first, end_block, src_index, src_block_off = runs[i]
-        if block >= end_block:
-            return _ZERO_BLOCK
-        source = self._sources[src_index]
-        byte_off = (src_block_off + (block - first)) * BLOCK_SIZE
-        remaining = source.size - byte_off
-        if remaining <= 0:
-            return _ZERO_BLOCK
-        data = os.pread(source.fd, min(BLOCK_SIZE, remaining), byte_off)
-        if len(data) < BLOCK_SIZE:
-            data = data + bytes(BLOCK_SIZE - len(data))
-        return data
+        out = bytearray(BLOCK_SIZE)
+        self._copy_data_block(out, 0, block)
+        return bytes(out)
 
     def __getitem__(self, s):
         """Read bytes by integer index or ``step == 1`` slice, like ``bytes``."""
