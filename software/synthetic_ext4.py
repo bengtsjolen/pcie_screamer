@@ -788,7 +788,10 @@ class SyntheticExt4:
                     meta[L["gdt_start"] + i][:] = \
                         gdt[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE]
 
-        self._meta = {block: bytes(data) for block, data in meta.items()}
+        self._meta = {
+            block: (bytes(data) + bytes(BLOCK_SIZE))[:BLOCK_SIZE]
+            for block, data in meta.items()
+        }
 
     def set_profiler(self, profiler):
         """Attach an opt-in read profiler, or None to disable it."""

@@ -8,6 +8,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "software"))
 
 import synthetic_ext4 as synthetic
+import nvme_ft601_server as server
 
 
 def _make_file(root, name, data):
@@ -109,6 +110,32 @@ class TestSyntheticMmap(unittest.TestCase):
         self.assertEqual(profile.data_blocks, 1)
         self.assertEqual(profile.meta_blocks, 0)
         self.assertEqual(profile.zero_blocks, 0)
+
+
+    def test_multigroup_metadata_blocks_are_full_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sparse.bin"
+            with open(path, "wb") as f:
+                f.truncate(600 * 1024 * 1024)
+            img = synthetic.SyntheticExt4([str(path)])
+            try:
+                for block, data in img._meta.items():
+                    self.assertEqual(len(data), synthetic.BLOCK_SIZE, block)
+                short = [b for b, d in img._meta.items()
+                         if len(d) != synthetic.BLOCK_SIZE]
+                self.assertEqual(short, [])
+                if 6 in img._meta:
+                    out = bytearray(64 * 1024)
+                    lba = 6 * synthetic.BLOCK_SIZE // server.BLOCK
+                    n = server.pack_replies(out, 0, img, [(lba, 8)])
+                    self.assertEqual(n, server.HEADER.size + synthetic.BLOCK_SIZE)
+                    self.assertEqual(
+                        bytes(out[server.HEADER.size:
+                                  server.HEADER.size + synthetic.BLOCK_SIZE]),
+                        img._meta[6],
+                    )
+            finally:
+                img.close()
 
 
 if __name__ == "__main__":
