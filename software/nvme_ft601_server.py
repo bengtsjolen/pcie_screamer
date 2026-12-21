@@ -115,13 +115,13 @@ import argparse
 import array
 import collections
 import ctypes
+import json
 import mmap
 import os
 import select
 import signal
 import socket
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -183,28 +183,34 @@ def serve_profile_enabled(env=None):
     return str(env.get(SERVE_PROFILE_ENV, "")).strip().lower() in _TRUE_FLAGS
 
 
-def server_commit(env=None, path=None):
-    """Short git hash of the checkout running this server, or "unknown"."""
-    env = os.environ if env is None else env
-    for key in ("NVME_SERVER_COMMIT", "ENIGMA_COMMIT"):
-        value = str(env.get(key, "")).strip()
-        if value:
-            return value
-    directory = os.path.dirname(os.path.abspath(path or __file__))
-    while True:
-        if os.path.isdir(os.path.join(directory, ".git")):
-            try:
-                output = subprocess.check_output(
-                    ["git", "-C", directory, "rev-parse", "--short=7", "HEAD"],
-                    stderr=subprocess.DEVNULL, text=True, timeout=1.0,
-                ).strip()
-            except Exception:
-                return "unknown"
-            return output or "unknown"
-        parent = os.path.dirname(directory)
-        if parent == directory:
-            return "unknown"
-        directory = parent
+APP_INFO_RESOURCE = "app_info.json"
+
+
+def _app_info_candidates():
+    here = os.path.dirname(os.path.abspath(__file__))
+    yield os.path.join(here, "..", "resources", "base", APP_INFO_RESOURCE)
+    yield os.path.join(os.path.dirname(sys.executable), "resources", "base",
+                       APP_INFO_RESOURCE)
+    yield os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                       "resources", "base", APP_INFO_RESOURCE)
+    yield os.path.join(os.getcwd(), "src", "main", "resources", "base",
+                       APP_INFO_RESOURCE)
+
+
+def server_commit(path=None):
+    """Short commit hash baked into app_info.json at package build time."""
+    paths = [path] if path is not None else _app_info_candidates()
+    for candidate in paths:
+        try:
+            with open(candidate, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict):
+            commit = data.get("commit")
+            if isinstance(commit, str) and commit.strip():
+                return commit.strip()
+    return "unknown"
 
 
 class ServeProfile:

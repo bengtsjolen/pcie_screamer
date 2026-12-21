@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -145,19 +146,36 @@ class TestServeProfileCommit(unittest.TestCase):
         text = server.ServeProfile(commit="abc1234").report()
         self.assertIn("  commit=abc1234\n", text)
 
-    def test_server_commit_env_override_and_fallback(self):
+    def test_server_commit_reads_app_info_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "app_info.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"schema": 1, "version": "2.2.0", "commit": "deadbee"}, f
+                )
+            self.assertEqual(server.server_commit(path=path), "deadbee")
+
+    def test_server_commit_missing_or_invalid_is_unknown(self):
         self.assertEqual(
-            server.server_commit({"NVME_SERVER_COMMIT": "deadbee"}),
-            "deadbee",
-        )
-        self.assertEqual(
-            server.server_commit({"ENIGMA_COMMIT": "cafebabe"}),
-            "cafebabe",
-        )
-        self.assertEqual(
-            server.server_commit({}, path="/no/such/dir/nvme_ft601_server.py"),
+            server.server_commit(path="/no/such/dir/app_info.json"),
             "unknown",
         )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "app_info.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("not json")
+            self.assertEqual(server.server_commit(path=path), "unknown")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"schema": 1, "version": "2.2.0"}, f)
+            self.assertEqual(server.server_commit(path=path), "unknown")
+        with mock.patch.dict(
+            os.environ,
+            {"NVME_SERVER_COMMIT": "deadbee", "ENIGMA_COMMIT": "cafebabe"},
+        ):
+            self.assertEqual(
+                server.server_commit(path="/no/such/dir/app_info.json"),
+                "unknown",
+            )
 
 
 if __name__ == "__main__":
