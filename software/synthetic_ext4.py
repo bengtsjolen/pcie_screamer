@@ -174,7 +174,7 @@ def _estimate_blocks(data_blocks, file_sizes):
 class _Source:
     """One collected source file: its path, name, and stat metadata."""
 
-    __slots__ = ("path", "name", "size", "mode", "mtime", "fd", "mm", "mm_len", "mv")
+    __slots__ = ("path", "name", "size", "mode", "mtime", "fd", "mm", "mm_len")
 
     def __init__(self, path, name, size, mode, mtime, fd):
         self.path = path
@@ -185,7 +185,6 @@ class _Source:
         self.fd = fd
         self.mm = None
         self.mm_len = 0
-        self.mv = None
 
 
 def _validate_name(name):
@@ -211,12 +210,6 @@ def _validate_label(label):
 
 def _close_all(sources):
     for source in sources:
-        if source.mv is not None:
-            try:
-                source.mv.release()
-            except (BufferError, ValueError):
-                pass
-            source.mv = None
         if source.mm is not None:
             try:
                 source.mm.close()
@@ -826,13 +819,8 @@ class SyntheticExt4:
             mm = mmap.mmap(source.fd, length, access=mmap.ACCESS_READ)
         except (OSError, ValueError):
             return None
-        try:
-            mm.madvise(mmap.MADV_SEQUENTIAL)
-        except (AttributeError, OSError):
-            pass
         source.mm = mm
         source.mm_len = length
-        source.mv = memoryview(mm)
         return mm
 
     def read_into(self, out, n, start, nbytes):
@@ -932,7 +920,7 @@ class SyntheticExt4:
             elif byte_off + take > source.mm_len:
                 take = source.mm_len - byte_off
             if take > 0:
-                out[out_pos:out_pos + take] = source.mv[byte_off:byte_off + take]
+                out[out_pos:out_pos + take] = mm[byte_off:byte_off + take]
             if take < BLOCK_SIZE:
                 out[out_pos + take:out_pos + BLOCK_SIZE] = bytes(BLOCK_SIZE - take)
             return
@@ -971,7 +959,7 @@ class SyntheticExt4:
             avail = max(0, min(take, source.mm_len - byte_off))
             t0 = time.perf_counter()
             if avail > 0:
-                out[out_pos:out_pos + avail] = source.mv[byte_off:byte_off + avail]
+                out[out_pos:out_pos + avail] = mm[byte_off:byte_off + avail]
             profile.note_pread(time.perf_counter() - t0, avail)
             if avail < BLOCK_SIZE:
                 out[out_pos + avail:out_pos + BLOCK_SIZE] = bytes(BLOCK_SIZE - avail)
@@ -1003,7 +991,7 @@ class SyntheticExt4:
             elif byte_off + n > source.mm_len:
                 n = source.mm_len - byte_off
             if n > 0:
-                out[out_pos:out_pos + n] = source.mv[byte_off:byte_off + n]
+                out[out_pos:out_pos + n] = mm[byte_off:byte_off + n]
             if n < take:
                 out[out_pos + n:out_pos + take] = bytes(take - n)
             return
@@ -1034,7 +1022,7 @@ class SyntheticExt4:
             t0 = time.perf_counter()
             if n > 0:
                 out[out_pos:out_pos + n] = \
-                    source.mv[block_byte_off + block_off:block_byte_off + block_off + n]
+                    mm[block_byte_off + block_off:block_byte_off + block_off + n]
             profile.note_pread(time.perf_counter() - t0, avail)
             if n < take:
                 out[out_pos + n:out_pos + take] = bytes(take - n)
@@ -1060,7 +1048,6 @@ class SyntheticExt4:
         run_hint = self._run_hint
         blk = BLOCK_SIZE
         mask = blk - 1
-        out_view = memoryview(out)
         for lba, count in reads:
             start = lba * sector_size
             nbytes = count * sector_size
@@ -1071,71 +1058,6 @@ class SyntheticExt4:
                 continue
             wire_header.pack_into(out, n, magic, op_data, lba, count)
             n += header_size
-            if nbytes == blk and (start & mask) == 0:
-                block = start >> 12
-                data = meta.get(block)
-                if data is not None:
-                    if profile is not None:
-                        profile.note_meta_block()
-                    out_view[n:n + blk] = data
-                    n += nbytes
-                    continue
-                run = None
-                if run_hint < len(runs):
-                    r = runs[run_hint]
-                    if r[0] <= block < r[1]:
-                        run = r
-                if run is None:
-                    run = self._lookup_run(block)
-                    run_hint = self._run_hint
-                if run is None:
-                    if profile is not None:
-                        profile.note_zero_block()
-                    out_view[n:n + blk] = zero
-                    n += nbytes
-                    continue
-                first, _end_block, src_index, src_block_off = run
-                source = sources[src_index]
-                byte_off = (src_block_off + (block - first)) * blk
-                remaining = source.size - byte_off
-                if remaining <= 0:
-                    if profile is not None:
-                        profile.note_zero_block()
-                    out_view[n:n + blk] = zero
-                    n += nbytes
-                    continue
-                data_take = blk if remaining >= blk else remaining
-                mm = source.mm
-                if mm is None:
-                    mm = self._source_mmap(source)
-                if mm is not None:
-                    if byte_off >= source.mm_len:
-                        data_take = 0
-                    elif byte_off + data_take > source.mm_len:
-                        data_take = source.mm_len - byte_off
-                    if profile is not None:
-                        t0 = time.perf_counter()
-                        if data_take > 0:
-                            out_view[n:n + data_take] = \
-                                source.mv[byte_off:byte_off + data_take]
-                        profile.note_pread(time.perf_counter() - t0, data_take)
-                    elif data_take > 0:
-                        out_view[n:n + data_take] = \
-                            source.mv[byte_off:byte_off + data_take]
-                    if data_take < blk:
-                        out_view[n + data_take:n + blk] = bytes(blk - data_take)
-                else:
-                    if profile is not None:
-                        t0 = time.perf_counter()
-                        data = os.pread(source.fd, data_take, byte_off)
-                        profile.note_pread(time.perf_counter() - t0, len(data))
-                    else:
-                        data = os.pread(source.fd, data_take, byte_off)
-                    if len(data) < blk:
-                        data = data + bytes(blk - len(data))
-                    out_view[n:n + blk] = data
-                n += nbytes
-                continue
             pos = start
             end = start + nbytes
             out_pos = n
@@ -1150,7 +1072,7 @@ class SyntheticExt4:
                 if data is not None:
                     if profile is not None:
                         profile.note_meta_block()
-                    out_view[out_pos:out_pos + take] = data[block_off:block_off + take]
+                    out[out_pos:out_pos + take] = data[block_off:block_off + take]
                     pos += take
                     out_pos += take
                     continue
@@ -1166,7 +1088,7 @@ class SyntheticExt4:
                     if run is None:
                         if profile is not None:
                             profile.note_zero_block()
-                        out_view[out_pos:out_pos + blk] = zero
+                        out[out_pos:out_pos + blk] = zero
                         pos += blk
                         out_pos += blk
                         continue
@@ -1177,7 +1099,7 @@ class SyntheticExt4:
                     if remaining <= 0:
                         if profile is not None:
                             profile.note_zero_block()
-                        out_view[out_pos:out_pos + blk] = zero
+                        out[out_pos:out_pos + blk] = zero
                         pos += blk
                         out_pos += blk
                         continue
@@ -1193,12 +1115,12 @@ class SyntheticExt4:
                         if profile is not None:
                             t0 = time.perf_counter()
                             if data_take > 0:
-                                out_view[out_pos:out_pos + data_take] = \
-                                    source.mv[byte_off:byte_off + data_take]
+                                out[out_pos:out_pos + data_take] = \
+                                    mm[byte_off:byte_off + data_take]
                             profile.note_pread(time.perf_counter() - t0, data_take)
                         elif data_take > 0:
-                            out_view[out_pos:out_pos + data_take] = \
-                                source.mv[byte_off:byte_off + data_take]
+                            out[out_pos:out_pos + data_take] = \
+                                mm[byte_off:byte_off + data_take]
                         if data_take < blk:
                             out[out_pos + data_take:out_pos + blk] = \
                                 bytes(blk - data_take)
@@ -1211,7 +1133,7 @@ class SyntheticExt4:
                             data = os.pread(source.fd, data_take, byte_off)
                         if len(data) < blk:
                             data = data + bytes(blk - len(data))
-                        out_view[out_pos:out_pos + blk] = data
+                        out[out_pos:out_pos + blk] = data
                     pos += blk
                     out_pos += blk
                     continue
