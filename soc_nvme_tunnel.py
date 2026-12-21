@@ -19,6 +19,7 @@ from gateware.ft601_tunnel import Ft601Tunnel
 
 from soc_nvme_squirrel import Builder, CPU_SPIN_SCALE, SoCNVMeSquirrel
 from platforms.pcie_squirrel import Platform
+from software.bitstream_metadata import write_build_metadata
 
 
 class SoCNVMeTunnel(SoCNVMeSquirrel):
@@ -150,6 +151,14 @@ def main():
         return
 
     builder.build(run=args.build, build_name=soc.build_name)
+
+    if args.build:
+        build_root = os.path.dirname(builder.gateware_dir)
+        version_path = os.path.join(build_root, "software", "bios", "bios.version")
+        write_build_metadata(
+            build_root, builder.gateware_dir, soc.build_name,
+            version_path=version_path,
+        )
 
     if args.load:
         prog = platform.create_programmer()

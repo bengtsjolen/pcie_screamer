@@ -31,10 +31,13 @@ CFLAGS += -fno-jump-tables -fno-asynchronous-unwind-tables \
 OBJECTS = main.o crt0.o
 LSCRIPT = linker.ld
 
-all: bios.bin
+all: bios.bin bios.version
 
 %.bin: %.elf
 	$(OBJCOPY) -O binary $< $@
+
+bios.version: bios.bin
+	printf '%s\n' '$(BUILD_VERSION)' > $@
 
 bios.elf: $(BIOS_DIRECTORY)/$(LSCRIPT) $(OBJECTS)
 	$(CC) $(LDFLAGS) -T $(BIOS_DIRECTORY)/$(LSCRIPT) -N -o $@ $(OBJECTS)
@@ -58,7 +61,7 @@ $(BUILDINC_DIRECTORY)/../libc/picolibc.h: $(SOC_DIRECTORY)/software/libc/picolib
 main.o: $(BUILDINC_DIRECTORY)/../libc/picolibc.h $(BIOS_DIRECTORY)/Makefile
 
 clean:
-	$(RM) $(OBJECTS) bios.elf bios.bin
+	$(RM) $(OBJECTS) bios.elf bios.bin bios.version
 
 .PHONY: all clean
 
