@@ -36,6 +36,7 @@ class TestSyntheticPackFast(unittest.TestCase):
                 bytes(out[server.HEADER.size:server.HEADER.size + 4096]),
                 data[:4096],
             )
+            self.assertIsNotNone(img._sources[0].mv)
 
     def test_pack_replies_synthetic_fast_path_preserves_profile_counts(self):
         data = bytes((i * 5) & 0xff for i in range((1 << 20) + 5000))

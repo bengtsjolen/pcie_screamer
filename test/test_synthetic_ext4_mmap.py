@@ -63,6 +63,7 @@ class TestSyntheticMmap(unittest.TestCase):
             self.img.read_into(buf, 0, self.base, synthetic.BLOCK_SIZE)
         self.assertEqual(bytes(buf), self.data[:synthetic.BLOCK_SIZE])
         self.assertIsNotNone(self.img._sources[0].mm)
+        self.assertIsNotNone(self.img._sources[0].mv)
 
     def test_mmap_unaligned_cross_block_and_short_tail(self):
         buf = bytearray(5000)
@@ -81,8 +82,10 @@ class TestSyntheticMmap(unittest.TestCase):
         self.img.read_into(buf, 0, self.base, synthetic.BLOCK_SIZE)
         source = self.img._sources[0]
         self.assertIsNotNone(source.mm)
+        self.assertIsNotNone(source.mv)
         self.img.close()
         self.assertIsNone(source.mm)
+        self.assertIsNone(source.mv)
         self.assertIsNone(source.fd)
 
     def test_disabled_read_does_not_call_timer_for_mmap(self):
