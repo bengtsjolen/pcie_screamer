@@ -214,13 +214,13 @@ def _close_all(sources):
         if source.mv is not None:
             try:
                 source.mv.release()
-            except (BufferError, ValueError):
+            except Exception:
                 pass
             source.mv = None
         if source.mm is not None:
             try:
                 source.mm.close()
-            except (OSError, ValueError):
+            except Exception:
                 pass
             source.mm = None
             source.mm_len = 0
@@ -814,6 +814,8 @@ class SyntheticExt4:
 
     def _source_mmap(self, source):
         if source.mm is not None:
+            if source.mv is None:
+                source.mv = memoryview(source.mm)
             return source.mm
         if source.size < MMAP_MIN_SIZE:
             return None
@@ -828,7 +830,7 @@ class SyntheticExt4:
             return None
         try:
             mm.madvise(mmap.MADV_SEQUENTIAL)
-        except (AttributeError, OSError):
+        except Exception:
             pass
         source.mm = mm
         source.mm_len = length
@@ -1200,7 +1202,7 @@ class SyntheticExt4:
                             out_view[out_pos:out_pos + data_take] = \
                                 source.mv[byte_off:byte_off + data_take]
                         if data_take < blk:
-                            out[out_pos + data_take:out_pos + blk] = \
+                            out_view[out_pos + data_take:out_pos + blk] = \
                                 bytes(blk - data_take)
                     else:
                         if profile is not None:
@@ -1217,13 +1219,14 @@ class SyntheticExt4:
                     continue
                 if profile is not None:
                     self._copy_data_slice_profiled(
-                        out, out_pos, block, block_off, take, profile)
+                        out_view, out_pos, block, block_off, take, profile)
                 else:
-                    self._copy_data_slice(out, out_pos, block, block_off, take)
+                    self._copy_data_slice(out_view, out_pos, block, block_off, take)
                 pos += take
                 out_pos += take
             n += nbytes
         self._run_hint = run_hint
+        out_view.release()
         return n
 
     def _data_block_profiled(self, block, profile):

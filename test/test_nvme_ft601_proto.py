@@ -509,6 +509,8 @@ class _QuietDevice:
 
 
 class _ReloadDevice:
+    TIMEOUT_MS = 20
+
     def __init__(self):
         self.written = []
         self.closed = False
