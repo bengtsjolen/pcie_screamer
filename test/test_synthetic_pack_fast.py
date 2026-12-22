@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "software"))
@@ -96,6 +97,89 @@ class TestSyntheticPackFast(unittest.TestCase):
             self.assertEqual(out[:server.HEADER.size], server.WIRE_HEADER.pack(
                 server.MAGIC, server.OP_ERROR, len(img) // server.BLOCK + 1, 1
             ))
+
+    def _sparse_image(self, tmp, size):
+        path = os.path.join(tmp, "sparse.bin")
+        with open(path, "wb") as f:
+            f.truncate(size)
+        img = SyntheticExt4([path])
+        self.addCleanup(img.close)
+        return img
+
+    def test_prefetch_windows_are_sparse_and_monotonic(self):
+        size = 24 << 20
+        with tempfile.TemporaryDirectory() as tmp:
+            img = self._sparse_image(tmp, size)
+            first = img._run_starts[0]
+            out = bytearray(64 * 1024)
+            calls = []
+
+            def fake_fadvise(fd, offset, length, advice):
+                calls.append((offset, length, advice))
+
+            with mock.patch("synthetic_ext4.os.posix_fadvise",
+                            side_effect=fake_fadvise):
+                for off in (0, 5 << 20, 6 << 20, 13 << 20, 14 << 20, 22 << 20):
+                    block = first + off // 4096
+                    lba = block * 4096 // server.BLOCK
+                    n = server.pack_replies(out, 0, img, [(lba, 8)])
+                    self.assertEqual(n, server.HEADER.size + 4096)
+
+            self.assertEqual(calls, [
+                (0, 8 << 20, os.POSIX_FADV_WILLNEED),
+                (8 << 20, 8 << 20, os.POSIX_FADV_WILLNEED),
+                (16 << 20, 8 << 20, os.POSIX_FADV_WILLNEED),
+            ])
+
+    def test_prefetch_failure_falls_back_without_retrying(self):
+        size = 24 << 20
+        with tempfile.TemporaryDirectory() as tmp:
+            img = self._sparse_image(tmp, size)
+            first = img._run_starts[0]
+            out = bytearray(64 * 1024)
+            calls = []
+
+            def fail_fadvise(fd, offset, length, advice):
+                calls.append((offset, length, advice))
+                raise OSError("prefetch unsupported")
+
+            with mock.patch("synthetic_ext4.os.posix_fadvise",
+                            side_effect=fail_fadvise):
+                lba = first * 4096 // server.BLOCK
+                n = server.pack_replies(out, 0, img, [(lba, 8)])
+                self.assertEqual(n, server.HEADER.size + 4096)
+                self.assertEqual(
+                    bytes(out[server.HEADER.size:server.HEADER.size + 4096]),
+                    bytes(4096),
+                )
+                self.assertTrue(img._sources[0].prefetch_failed)
+
+                off = 14 << 20
+                block = first + off // 4096
+                lba = block * 4096 // server.BLOCK
+                n = server.pack_replies(out, 0, img, [(lba, 8)])
+                self.assertEqual(n, server.HEADER.size + 4096)
+
+            self.assertEqual(len(calls), 1)
+
+    def test_small_file_read_does_not_call_prefetch(self):
+        data = bytes((i * 3) & 0xff for i in range(9000))
+        with tempfile.TemporaryDirectory() as tmp:
+            img, _ = self._image(tmp, data)
+            block = img._run_starts[0]
+            lba = block * 4096 // server.BLOCK
+            out = bytearray(64 * 1024)
+            with mock.patch(
+                "synthetic_ext4.os.posix_fadvise",
+                side_effect=AssertionError("prefetch should not be called"),
+            ):
+                n = server.pack_replies(out, 0, img, [(lba, 8)])
+            self.assertEqual(n, server.HEADER.size + 4096)
+            self.assertEqual(
+                bytes(out[server.HEADER.size:server.HEADER.size + 4096]),
+                data[:4096],
+            )
+            self.assertFalse(img._sources[0].prefetch_failed)
 
 
 if __name__ == "__main__":
