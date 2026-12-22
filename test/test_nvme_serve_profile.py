@@ -80,7 +80,27 @@ class ServeProfileTests(unittest.TestCase):
         self.assertIn("turnaround_avg=35.0ms", text)
         self.assertIn("active: window=0.035s MB/s=0.13", text)
         self.assertIn("host_busy: total=15.000ms MB/s=0.31", text)
+        self.assertIn(
+            "turnaround_over: >10ms=1 >100ms=0 >500ms=0 >1000ms=0", text
+        )
         self.assertGreaterEqual(text.count("\n"), 3)
+
+    def test_slow_turnaround_prints_event_and_counts_buckets(self):
+        p = server.ServeProfile()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            p.note_turnaround(0.15, pack_s=0.12, write_s=0.03,
+                              nbytes=4096, bursts=1)
+        self.assertIn("serve slow turnaround:", out.getvalue())
+        self.assertIn("turnaround=150.0ms", out.getvalue())
+        self.assertIn("pack=120.0ms", out.getvalue())
+        self.assertIn("write=30.0ms", out.getvalue())
+        self.assertIn("bytes=4096", out.getvalue())
+        self.assertIn("bursts=1", out.getvalue())
+        text = p.report()
+        self.assertIn(
+            "turnaround_over: >10ms=1 >100ms=1 >500ms=0 >1000ms=0", text
+        )
 
     def test_disabled_synthetic_read_does_not_call_timer(self):
         with tempfile.TemporaryDirectory() as d:

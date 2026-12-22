@@ -217,6 +217,10 @@ def server_commit(path=None):
     return "unknown"
 
 
+TURNAROUND_THRESHOLDS = (0.010, 0.100, 0.500, 1.000)
+SLOW_TURNAROUND_S = 0.100
+
+
 class ServeProfile:
     """Aggregate timings for one disk-serve run.
 
@@ -245,6 +249,7 @@ class ServeProfile:
         self.turnaround_n = 0
         self.turnaround_s = 0.0
         self.turnaround_max_s = 0.0
+        self.turnaround_over = [0] * len(TURNAROUND_THRESHOLDS)
         self._activity_start = None
         self._activity_last = None
 
@@ -283,11 +288,23 @@ class ServeProfile:
         self.bursts += bursts
         self._activity_last = self._clock() if when is None else when
 
-    def note_turnaround(self, seconds):
+    def note_turnaround(self, seconds, pack_s=None, write_s=None,
+                        nbytes=None, bursts=None):
         self.turnaround_n += 1
         self.turnaround_s += seconds
         if seconds > self.turnaround_max_s:
             self.turnaround_max_s = seconds
+        for index, threshold in enumerate(TURNAROUND_THRESHOLDS):
+            if seconds > threshold:
+                self.turnaround_over[index] += 1
+        if seconds >= SLOW_TURNAROUND_S:
+            print(
+                f"serve slow turnaround: t={self._clock() - self._start:.3f}s "
+                f"turnaround={seconds * 1000:.1f}ms "
+                f"pack={(pack_s or 0.0) * 1000:.1f}ms "
+                f"write={(write_s or 0.0) * 1000:.1f}ms "
+                f"bytes={nbytes or 0} bursts={bursts or 0}",
+                flush=True)
 
     def report(self):
         duration = max(self._clock() - self._start, 1e-9)
@@ -320,7 +337,11 @@ class ServeProfile:
             f"write={self.write_s * 1000:.3f}ms\n"
             f"  wait={self.wait_s * 1000:.3f}ms "
             f"turnaround_avg={avg_ms:.1f}ms "
-            f"turnaround_max={self.turnaround_max_s * 1000:.1f}ms")
+            f"turnaround_max={self.turnaround_max_s * 1000:.1f}ms\n"
+            "  turnaround_over: "
+            + " ".join(f">{threshold * 1000:.0f}ms={count}"
+                       for threshold, count
+                       in zip(TURNAROUND_THRESHOLDS, self.turnaround_over)))
 
 
 def _on_wire(blob):
@@ -3107,7 +3128,13 @@ def _serve(dev, image, tunnel=None, stop=None, ready=None, reload=None,
         if profile is not None:
             profile.note_write(t1 - t0, n, k, when=t1)
             if profile_turn_start is not None:
-                profile.note_turnaround(t1 - profile_turn_start)
+                profile.note_turnaround(
+                    t1 - profile_turn_start,
+                    pack_s=t0 - profile_turn_start,
+                    write_s=t1 - t0,
+                    nbytes=n,
+                    bursts=k,
+                )
                 profile_turn_start = None
         if last_write is not None:
             gap_s += t0 - last_write
