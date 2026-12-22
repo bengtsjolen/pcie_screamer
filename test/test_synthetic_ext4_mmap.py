@@ -37,6 +37,12 @@ class _Profile:
         self.pread_bytes += nbytes
         self.data_blocks += 1
 
+    def note_prefetch(self, seconds, nbytes):
+        pass
+
+    def note_prefetch_failed(self, seconds, error):
+        pass
+
     def note_meta_block(self):
         self.meta_blocks += 1
 

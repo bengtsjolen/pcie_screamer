@@ -864,12 +864,18 @@ class SyntheticExt4:
         if length <= 0:
             source.prefetch_at = 1 << 62
             return
+        profile = self._profile
+        t0 = time.perf_counter() if profile is not None else 0.0
         try:
             os.posix_fadvise(source.fd, start, length, os.POSIX_FADV_WILLNEED)
-        except (AttributeError, OSError, ValueError):
+        except (AttributeError, OSError, ValueError) as exc:
             source.prefetch_failed = True
             source.prefetch_at = 1 << 62
+            if profile is not None:
+                profile.note_prefetch_failed(time.perf_counter() - t0, exc)
             return
+        if profile is not None:
+            profile.note_prefetch(time.perf_counter() - t0, length)
         source.prefetch_end = start + length
         if source.prefetch_end >= mm_len:
             source.prefetch_at = 1 << 62

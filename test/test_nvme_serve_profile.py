@@ -83,7 +83,22 @@ class ServeProfileTests(unittest.TestCase):
         self.assertIn(
             "turnaround_over: >10ms=1 >100ms=0 >500ms=0 >1000ms=0", text
         )
+        self.assertIn(
+            "prefetch: calls=0 bytes=0 time=0.000ms failures=0 error=none",
+            text,
+        )
         self.assertGreaterEqual(text.count("\n"), 3)
+
+    def test_profile_reports_prefetch_stats(self):
+        p = server.ServeProfile()
+        p.note_prefetch(0.002, 8 << 20)
+        p.note_prefetch_failed(0.001, OSError("prefetch unsupported"))
+        text = p.report()
+        self.assertIn(
+            "prefetch: calls=1 bytes=8388608 time=3.000ms "
+            "failures=1 error=OSError: prefetch unsupported",
+            text,
+        )
 
     def test_slow_turnaround_prints_event_and_counts_buckets(self):
         p = server.ServeProfile()
