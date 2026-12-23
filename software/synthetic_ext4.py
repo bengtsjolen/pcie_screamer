@@ -857,7 +857,8 @@ class SyntheticExt4:
             source.prefetch_at = 1 << 62
             return
         start = source.prefetch_end
-        if byte_off < source.prefetch_start or start < byte_off:
+        new_run = byte_off < source.prefetch_start or start < byte_off
+        if new_run:
             start = byte_off & ~(BLOCK_SIZE - 1)
         length = mm_len - start
         if length > PREFETCH_CHUNK:
@@ -877,7 +878,8 @@ class SyntheticExt4:
             return
         if profile is not None:
             profile.note_prefetch(time.perf_counter() - t0, length)
-        source.prefetch_start = start
+        if new_run:
+            source.prefetch_start = start
         source.prefetch_end = start + length
         if source.prefetch_end >= mm_len:
             source.prefetch_at = 1 << 62
