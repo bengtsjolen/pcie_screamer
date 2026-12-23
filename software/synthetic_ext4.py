@@ -27,10 +27,6 @@ FREE_SLACK = 1 << 20
 # Small files stay on pread so a source truncated after construction still
 # reads as zeros; large source files are mapped lazily and read with a copy.
 MMAP_MIN_SIZE = 1 << 20
-# Prefetch mapped source files in large, sparse windows so page faults happen
-# during target idle time instead of on the critical read path.
-PREFETCH_CHUNK = 8 << 20
-PREFETCH_MARGIN = 2 << 20
 
 # A group 0 inode table holds inodes 1..ipg; inodes 1..10 are reserved and the
 # root directory is inode 2, so group 0 contributes ipg - 10 usable inodes and
@@ -178,10 +174,7 @@ def _estimate_blocks(data_blocks, file_sizes):
 class _Source:
     """One collected source file: its path, name, and stat metadata."""
 
-    __slots__ = (
-        "path", "name", "size", "mode", "mtime", "fd", "mm", "mm_len", "mv",
-        "prefetch_end", "prefetch_start", "prefetch_at", "prefetch_failed",
-    )
+    __slots__ = ("path", "name", "size", "mode", "mtime", "fd", "mm", "mm_len", "mv")
 
     def __init__(self, path, name, size, mode, mtime, fd):
         self.path = path
@@ -193,10 +186,6 @@ class _Source:
         self.mm = None
         self.mm_len = 0
         self.mv = None
-        self.prefetch_end = 0
-        self.prefetch_start = 0
-        self.prefetch_at = 0
-        self.prefetch_failed = False
 
 
 def _validate_name(name):
@@ -851,41 +840,6 @@ class SyntheticExt4:
         source.mv = memoryview(mm)
         return mm
 
-    def _prefetch_source(self, source, byte_off):
-        mm_len = source.mm_len
-        if source.prefetch_failed or byte_off >= mm_len:
-            source.prefetch_at = 1 << 62
-            return
-        start = source.prefetch_end
-        new_run = byte_off < source.prefetch_start or start < byte_off
-        if new_run:
-            start = byte_off & ~(BLOCK_SIZE - 1)
-        length = mm_len - start
-        if length > PREFETCH_CHUNK:
-            length = PREFETCH_CHUNK
-        if length <= 0:
-            source.prefetch_at = 1 << 62
-            return
-        profile = self._profile
-        t0 = time.perf_counter() if profile is not None else 0.0
-        try:
-            os.posix_fadvise(source.fd, start, length, os.POSIX_FADV_WILLNEED)
-        except (AttributeError, OSError, ValueError) as exc:
-            source.prefetch_failed = True
-            source.prefetch_at = 1 << 62
-            if profile is not None:
-                profile.note_prefetch_failed(time.perf_counter() - t0, exc)
-            return
-        if profile is not None:
-            profile.note_prefetch(time.perf_counter() - t0, length)
-        if new_run:
-            source.prefetch_start = start
-        source.prefetch_end = start + length
-        if source.prefetch_end >= mm_len:
-            source.prefetch_at = 1 << 62
-        else:
-            source.prefetch_at = source.prefetch_end - PREFETCH_MARGIN
-
     def read_into(self, out, n, start, nbytes):
         """Copy ``[start, start + nbytes)`` of the volume into ``out[n:n + nbytes]``.
 
@@ -978,8 +932,6 @@ class SyntheticExt4:
         if mm is None:
             mm = self._source_mmap(source)
         if mm is not None:
-            if byte_off >= source.prefetch_at or byte_off < source.prefetch_start:
-                self._prefetch_source(source, byte_off)
             if byte_off >= source.mm_len:
                 take = 0
             elif byte_off + take > source.mm_len:
@@ -1021,8 +973,6 @@ class SyntheticExt4:
         if mm is None:
             mm = self._source_mmap(source)
         if mm is not None:
-            if byte_off >= source.prefetch_at or byte_off < source.prefetch_start:
-                self._prefetch_source(source, byte_off)
             avail = max(0, min(take, source.mm_len - byte_off))
             t0 = time.perf_counter()
             if avail > 0:
@@ -1053,8 +1003,6 @@ class SyntheticExt4:
         n = take if take <= remaining else remaining
         mm = self._source_mmap(source)
         if mm is not None:
-            if byte_off >= source.prefetch_at or byte_off < source.prefetch_start:
-                self._prefetch_source(source, byte_off)
             if byte_off >= source.mm_len:
                 n = 0
             elif byte_off + n > source.mm_len:
@@ -1086,9 +1034,6 @@ class SyntheticExt4:
         block_len = BLOCK_SIZE if remaining >= BLOCK_SIZE else remaining
         mm = self._source_mmap(source)
         if mm is not None:
-            if (block_byte_off + block_off >= source.prefetch_at or
-                    block_byte_off + block_off < source.prefetch_start):
-                self._prefetch_source(source, block_byte_off + block_off)
             avail = max(0, min(block_len, source.mm_len - block_byte_off))
             n = max(0, min(take, avail - block_off))
             t0 = time.perf_counter()
@@ -1178,8 +1123,6 @@ class SyntheticExt4:
                 if mm is None:
                     mm = self._source_mmap(source)
                 if mm is not None:
-                    if byte_off >= source.prefetch_at or byte_off < source.prefetch_start:
-                        self._prefetch_source(source, byte_off)
                     if byte_off >= source.mm_len:
                         data_take = 0
                     elif byte_off + data_take > source.mm_len:
@@ -1257,8 +1200,6 @@ class SyntheticExt4:
                     if mm is None:
                         mm = self._source_mmap(source)
                     if mm is not None:
-                        if byte_off >= source.prefetch_at or byte_off < source.prefetch_start:
-                            self._prefetch_source(source, byte_off)
                         if byte_off >= source.mm_len:
                             data_take = 0
                         elif byte_off + data_take > source.mm_len:

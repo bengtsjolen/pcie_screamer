@@ -243,11 +243,6 @@ class ServeProfile:
         self.preads = 0
         self.pread_bytes = 0
         self.pread_s = 0.0
-        self.prefetch_calls = 0
-        self.prefetch_bytes = 0
-        self.prefetch_s = 0.0
-        self.prefetch_failures = 0
-        self.prefetch_error = None
         self.pack_s = 0.0
         self.write_s = 0.0
         self.wait_s = 0.0
@@ -276,24 +271,6 @@ class ServeProfile:
         self.pread_bytes += nbytes
         self.pread_s += seconds
         self.data_blocks += 1
-
-    def note_prefetch(self, seconds, nbytes):
-        self.prefetch_calls += 1
-        self.prefetch_bytes += nbytes
-        self.prefetch_s += seconds
-
-    def note_prefetch_failed(self, seconds, error):
-        self.prefetch_failures += 1
-        self.prefetch_s += seconds
-        if self.prefetch_error is None:
-            if isinstance(error, BaseException):
-                name = type(error).__name__
-                message = str(error)
-                self.prefetch_error = (
-                    f"{name}: {message}" if message else name
-                )
-            else:
-                self.prefetch_error = str(error)
 
     def note_meta_block(self):
         self.meta_blocks += 1
@@ -352,11 +329,6 @@ class ServeProfile:
             f"  blocks: data_blocks={self.data_blocks} "
             f"meta_blocks={self.meta_blocks} zero_blocks={self.zero_blocks} "
             f"preads={self.preads} pread_bytes={self.pread_bytes}\n"
-            f"  prefetch: calls={self.prefetch_calls} "
-            f"bytes={self.prefetch_bytes} "
-            f"time={self.prefetch_s * 1000:.3f}ms "
-            f"failures={self.prefetch_failures} "
-            f"error={self.prefetch_error or 'none'}\n"
             f"  wall: duration={duration:.3f}s MB/s={rate:.2f}\n"
             f"  active: window={active_window:.3f}s MB/s={active_rate:.2f}\n"
             f"  host_busy: total={busy * 1000:.3f}ms MB/s={busy_rate:.2f} "
